@@ -208,6 +208,11 @@ bool board_estop_pin(void)
   return (GPIOA->IDR & (1UL << 6)) == 0U;
 }
 
+bool board_uart_pending(void)
+{
+  return s_rx_tail != (RX_BUF_SIZE - DMA1_Channel5->CNDTR) % RX_BUF_SIZE;
+}
+
 size_t board_uart_read(uint8_t *buf, size_t max)
 {
   uint32_t head = (RX_BUF_SIZE - DMA1_Channel5->CNDTR) % RX_BUF_SIZE;
