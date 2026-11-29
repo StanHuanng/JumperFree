@@ -13,6 +13,7 @@
 #include "adc.h"
 #include "board.h"
 #include "ch446q.h"
+#include "clipmap.h"
 #include "console.h"
 #include "jf2_link.h"
 #include "jf2_state.h"
@@ -116,6 +117,53 @@ static void led_report(void)
 {
   out("LED level %lu/255, estimated chain current %lu mA\r\n",
       (unsigned long)ws2812_level(), (unsigned long)ws2812_current_ma());
+}
+
+/* Wait in 5 ms slices; true as soon as a host byte arrives (it stays in the buffer). */
+static bool boot_wait(uint32_t ms)
+{
+  for (uint32_t t = 0U; t < ms; t += 5U)
+  {
+    if (board_uart_pending())
+    {
+      return true;
+    }
+    board_delay_ms(5U);
+  }
+  return false;
+}
+
+/* Power-on LED check, one snake through all 48 clips: short pause after plug-in, then
+ * B1 -> B24 (front row), A24 -> A1 (back row), blue turning to green, hold, dark.
+ * About 2.5 s. The matrix is still in reset (all open). Any byte from the host ends it
+ * at once, so a Host that starts right after plug-in still gets its INFO answered. */
+#define BOOT_PAUSE_MS  400U
+#define BOOT_STEP_MS    35U
+#define BOOT_HOLD_MS   400U
+static void led_boot_sweep(void)
+{
+  bool stop = boot_wait(BOOT_PAUSE_MS);
+  for (uint32_t step = 0U; (step < WS2812_COUNT) && !stop; step++)
+  {
+    char row = (step < 24U) ? 'D' : 'U';  /* D = row B (front), U = row A (back) */
+    uint32_t col = (step < 24U) ? (step + 1U) : (48U - step);
+    uint8_t g = (uint8_t)(step * 5U);
+    for (uint32_t i = 0U; i < WS2812_COUNT; i++)
+    {
+      if ((CLIPMAP[i].row == row) && (CLIPMAP[i].col == col))
+      {
+        ws2812_set(CLIPMAP[i].led - 1U, 0U, g, (uint8_t)(255U - g));
+      }
+    }
+    ws2812_show();
+    stop = boot_wait(BOOT_STEP_MS);
+  }
+  if (!stop)
+  {
+    (void)boot_wait(BOOT_HOLD_MS);
+  }
+  ws2812_fill(0U, 0U, 0U);
+  ws2812_show();
 }
 
 /* Each LED in turn: red, green, blue. Abort with any key. */
@@ -443,6 +491,7 @@ int main(void)
   board_check_bootloader();  /* does not return after a 'boot' command */
   board_init();
   ws2812_init();  /* chain cleared before anything else is reported */
+  led_boot_sweep();
   adc_init();
   ch_init();
   jf2_link_init();  /* matrix enabled (all open) when +5V and -7V are in range */

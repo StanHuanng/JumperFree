@@ -43,6 +43,7 @@ void board_enter_bootloader(void);  /* reset into the ROM USART bootloader */
 void board_check_bootloader(void);  /* call first in main() */
 
 size_t board_uart_read(uint8_t *buf, size_t max);
+bool board_uart_pending(void);  /* received bytes waiting, none consumed */
 void board_uart_write(const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
