@@ -134,6 +134,8 @@ class DeviceClient:
         self._stopped_id: int | None = None
         self._stopped_changed = "no"
         self._caps_meas = False
+        self._caps_scan = False
+        self._caps_snap = False
         self.status: DeviceStatus | None = None
 
     def _ready(self) -> None:
@@ -163,6 +165,8 @@ class DeviceClient:
             if not {"sw", "txn"}.issubset(caps):
                 raise HostError("CAPABILITY_MISMATCH", "device needs sw and txn capabilities")
             self._caps_meas = "meas" in caps
+            self._caps_scan = "scan" in caps
+            self._caps_snap = "snap" in caps
             _hex(hello, "boot", 8)
             _require_armed(hello)
             config = self._session.request(("CFG", "GET", "max_ops"))
@@ -175,6 +179,38 @@ class DeviceClient:
             return status
 
     def _read_status(self) -> DeviceStatus:
+        if self._caps_snap:
+            try:
+                return self._read_snapshot()
+            except HostError as exc:
+                if exc.code != "DEVICE_ERROR" or exc.details.get("device_code") != "SNAP_TOO_LARGE":
+                    raise
+        return self._read_status_split()
+
+    def _read_snapshot(self) -> DeviceStatus:
+        reply = self._session.request(("SW", "SNAP"))
+        _require_armed(reply)
+        epoch, crc = _number(reply, "epoch"), int(_hex(reply, "crc", 8), 16)
+        packed = bytearray(80 * self._geometry.chips)
+        sparse = reply.kv.get("sparse", "")
+        if sparse != "-":
+            if not sparse or len(sparse) % 5 or not re.fullmatch(r"[0-9a-f]+", sparse):
+                raise HostError("MALFORMED_RESPONSE", "invalid sparse switch snapshot")
+            last = -1
+            for offset in range(0, len(sparse), 5):
+                index = int(sparse[offset:offset + 3], 16)
+                value = int(sparse[offset + 3:offset + 5], 16)
+                if not last < index < len(packed) or value == 0:
+                    raise HostError("MALFORMED_RESPONSE", "invalid sparse snapshot offset or value")
+                packed[index] = value
+                last = index
+        bitmap_size = 16 * self._geometry.chips
+        closed = tuple(int.from_bytes(packed[offset:offset + 16], "little")
+                       for offset in range(0, bitmap_size, 16))
+        tags = bytes(tag for pair in packed[bitmap_size:] for tag in (pair & 15, pair >> 4))
+        return self._verified_status(epoch, crc, closed, tags)
+
+    def _read_status_split(self) -> DeviceStatus:
         before = self._session.request(("SW", "STATUS"))
         _require_armed(before)
         chips, sent = self._geometry.chips, self._geometry.tags_x * 8  # tags per chip in SW TAGS
@@ -193,7 +229,11 @@ class DeviceClient:
         keys = ("epoch", "crc", "state", *(f"c{chip}" for chip in range(chips)))
         if any(before.kv.get(key) != after.kv.get(key) for key in keys):
             raise HostError("STATE_MISMATCH", "shadow changed while reading status/tags")
-        shadow = Shadow(closed, bytes(tags))
+        return self._verified_status(epoch, crc, closed, bytes(tags))
+
+    def _verified_status(self, epoch: int, crc: int, closed: tuple[int, ...], tags: bytes) -> DeviceStatus:
+        chips, sent = self._geometry.chips, self._geometry.tags_x * 8
+        shadow = Shadow(closed, tags)
         if (any(bitmap >> sent for bitmap in closed)
                 or any(bool(closed[chip] & (1 << bit)) != bool(tags[chip * 128 + bit])
                        for chip in range(chips) for bit in range(128))
@@ -360,6 +400,35 @@ class DeviceClient:
     def geometry(self) -> Geometry:
         return self._geometry
 
+    @property
+    def supports_survey(self) -> bool:
+        return self._caps_scan
+
+    def survey(self, clips: list[int]) -> list[dict[str, int | bool]]:
+        """Coarse ordered samples in one request. Never use for electrical acceptance."""
+        with self._lock:
+            self._ready()
+            if not self._caps_scan:
+                raise HostError("UNSUPPORTED", "device has no scan capability")
+            if (not 1 <= len(clips) <= self._geometry.leds
+                    or any(type(clip) is not int or not 0 <= clip < self._geometry.leds for clip in clips)
+                    or len(set(clips)) != len(clips)):
+                raise HostError("BAD_ARG", "scan requires distinct clip indexes")
+            nonce = str(secrets.randbits(32))
+            reply = self._session.request(("SCAN", nonce, *(str(clip) for clip in clips)))
+            _require_no_fault(reply)
+            values = reply.kv.get("values", "").split(",")
+            if len(values) != len(clips):
+                raise HostError("MALFORMED_RESPONSE", "scan returned the wrong number of samples")
+            readings = []
+            for value in values:
+                match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,5})):([01])", value)
+                if not match:
+                    raise HostError("MALFORMED_RESPONSE", "invalid scan sample")
+                mv = int(match[1])
+                readings.append({"mv": mv, "min_mv": mv, "max_mv": mv, "samples": 1, "temp": match[2] == "1"})
+            return readings
+
     def lease(self, ms: int) -> None:
         """Send `LEASE ms` (0 = never expire). On expiry the firmware opens all switches."""
         with self._lock:
@@ -398,6 +467,7 @@ class DeviceClient:
                     or type(window_ms) is not int or not 0 <= window_ms <= 1000):
                 raise HostError("BAD_ARG", "clip must be a clip index and window 0..1000 ms")
             reply = self._session.request(("MEAS", str(clip), str(window_ms)))
+            _require_no_fault(reply)
             values = {}
             for key in ("mv", "min", "max"):
                 raw = reply.kv.get(key, "")

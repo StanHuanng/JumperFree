@@ -37,7 +37,7 @@
 `host device-demo --mock` 由顶层 CLI 分发至 `service/device_demo.py`，仅在服务层
 编排路由测试数据、板级编译和 MockDevice 执行。详见 [DeviceClient](../host/device-client.md)。
 
-`jumperfree.agent` 的六个工具经同一个 `AgentSession` 调用 ControlService，保留其确认态与写门禁，
+`jumperfree.agent` 的工具经同一个 `AgentSession` 调用 ControlService，保留其确认态与写门禁，
 不调用 `acknowledge_unresolved`。会话生命周期与工具见 [Agent tools](../agent/tools.md)。
 
 板级 geometry（`core/geometry.py`）只定线上坐标范围与应答长度：v01 为 2 芯片、X0–7、16 颗 LED；

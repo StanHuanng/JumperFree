@@ -88,8 +88,8 @@ static void profile_info(void)
     /* reboot: all open, then every one of the 48 LEDs off */
     CHECK(mem.log_count==49 && mem.log[0].kind==MEMORY_ALL_OPEN);
     for (unsigned i=1; i<49; ++i) CHECK(mem.log[i].kind==MEMORY_LED && mem.log[i].clip==i-1);
-    exact("JF2 INFO\n","JF2 OK INFO fw=0.1.0 proto=2 caps=led,sw,txn,lease chips=7 board=mini boot=00ab12ef epoch=0 state=SAFE reset=por brightness_cap=64 lease_default_ms=0 max_ops=256\n");
-    exact("JF2 HELLO 2 aBc0\n","JF2 OK HELLO fw=0.1.0 proto=2 caps=led,sw,txn,lease chips=7 board=mini boot=00ab12ef epoch=0 state=ARMED reset=por nonce=aBc0\n");
+    exact("JF2 INFO\n","JF2 OK INFO fw=0.1.0 proto=2 caps=led,sw,txn,lease,snap chips=7 board=mini boot=00ab12ef epoch=0 state=SAFE reset=por brightness_cap=64 lease_default_ms=0 max_ops=256\n");
+    exact("JF2 HELLO 2 aBc0\n","JF2 OK HELLO fw=0.1.0 proto=2 caps=led,sw,txn,lease,snap chips=7 board=mini boot=00ab12ef epoch=0 state=ARMED reset=por nonce=aBc0\n");
 }
 
 static void op_parsing(void)
@@ -254,6 +254,12 @@ static bool fake_measure(void *ctx, uint8_t clip, uint16_t window, Jf2Meas *m)
     return true;
 }
 
+static bool fake_survey(void *ctx, uint8_t clip, Jf2Meas *m)
+{
+    ++((MemoryHw *)ctx)->now;
+    return fake_measure(ctx,clip,0,m);
+}
+
 static void measurement(void)
 {
     setup();
@@ -261,7 +267,7 @@ static void measurement(void)
     hw.measure=fake_measure;
     CHECK(jf2_init(&dev,&hw,memory_emit,&mem,UINT32_C(0x00ab12ef),JF2_RESET_POR));
     meas_calls=0;
-    contains("JF2 INFO\n","caps=led,sw,txn,lease,meas chips=7 board=mini");
+    contains("JF2 INFO\n","caps=led,sw,txn,lease,meas,snap chips=7 board=mini");
     exact("JF2 MEAS 3 0\n","JF2 ERR SAFE_MODE HELLO required without faults\n");
     CHECK(meas_calls==0);
     hello();
@@ -284,14 +290,40 @@ static void measurement(void)
     /* without the hook (v01 boards, plain memory backend) MEAS is unsupported */
     setup(); hello();
     exact("JF2 MEAS 3 0\n","JF2 ERR UNSUPPORTED no sensing hardware\n");
-    contains("JF2 INFO\n","caps=led,sw,txn,lease chips=7");
+    contains("JF2 INFO\n","caps=led,sw,txn,lease,snap chips=7");
+}
+
+static void survey_and_snapshot(void)
+{
+    setup();
+    Jf2Hw hw=memory_hw_binding(&mem);
+    hw.survey=fake_survey;
+    CHECK(jf2_init(&dev,&hw,memory_emit,&mem,UINT32_C(0x00ab12ef),JF2_RESET_POR));
+    meas_calls=0;
+    contains("JF2 INFO\n","caps=led,sw,txn,lease,scan,snap");
+    exact("JF2 SW SNAP\n","JF2 OK SW SNAP epoch=0 crc=32c5f669 state=SAFE sparse=-\n");
+    contains("JF2 SCAN 9 3\n","ERR SAFE_MODE");
+    hello();
+    exact("JF2 SCAN 9 3 1\n","JF2 OK SCAN 9 values=1003:1,1001:1\n");
+    CHECK(meas_calls==2);
+    contains("JF2 SCAN 9 3 3\n","ERR BAD_ARG");
+    contains("JF2 SCAN 9 3 48\n","ERR BAD_ARG");
+    CHECK(meas_calls==2);
+    exact("JF2 SCAN 9 3 47\n","JF2 ERR BUSY no free BUS\n");
+    CHECK(dev.epoch==0 && memory_matches(&mem,&dev));
+    begin(4,1);
+    contains("JF2 SCAN 9 3\n","ERR BUSY");
+    abort_txn(4);
+    exact("JF2 LEASE 1\n","JF2 OK LEASE 1\n");
+    contains("JF2 SCAN 9 3 1\n","ERR SAFE_MODE scan interrupted by safe state f=1");
+    CHECK(dev.mode==JF2_SAFE && memory_matches(&mem,&dev));
 }
 
 int core_self_tests(void)
 {
     passed=failed=0;
     profile_info(); op_parsing(); service_chip_limits(); conflict_rules();
-    status_tags_format(); leds_48(); measurement();
+    status_tags_format(); leds_48(); measurement(); survey_and_snapshot();
     printf("mini core self-tests: %zu passed, %zu failed\n",passed,failed);
     printf("sizeof: Jf2Device=%zu Jf2Shadow=%zu MemoryHw=%zu (host only)\n",
            sizeof(Jf2Device),sizeof(Jf2Shadow),sizeof(MemoryHw));

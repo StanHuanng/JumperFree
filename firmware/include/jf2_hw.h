@@ -27,5 +27,7 @@ typedef struct {
     void (*set_led)(void *, uint8_t, uint8_t, uint8_t, uint8_t);
     uint64_t (*now_ms)(void *);
     bool (*measure)(void *, uint8_t clip, uint16_t window_ms, Jf2Meas *);
+    /* Coarse, short-settling sample for locating candidates, not for pass/fail limits. */
+    bool (*survey)(void *, uint8_t clip, Jf2Meas *);
 } Jf2Hw;
 #endif

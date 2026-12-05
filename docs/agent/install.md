@@ -51,9 +51,9 @@ clients without Skills get them too.
 ## 3. Use
 
 1. Plug the board's USB-C cable into the computer first.
-2. Start a conversation and ask the Agent to wire your parts. It calls
-   `describe_board`, plans, asks you to confirm, lights the clips, waits for you,
-   then executes.
+2. Start a conversation and ask the Agent to wire your parts. It finds the board,
+   plans and lights the Clips. It gives each pin's position and LED color.
+   If you need to place parts, say they are ready once. The Agent then executes.
 3. Close the conversation: the LEDs go off and every switch opens.
 
 Only one conversation can own the board. A second one gets `PORT_BUSY`. Close any

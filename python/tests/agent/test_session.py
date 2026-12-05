@@ -74,6 +74,8 @@ class FlowTests(unittest.TestCase):
         second = self.ok(self.session.plan("create", "B", ["B1", "B2"]))
         self.ok(self.session.guide(first["plan_id"]))
         self.ok(self.session.guide(second["plan_id"]))
+        self.assertEqual(self.code(self.session.execute(first["plan_id"])), "PLAN_NOT_GUIDED")
+        self.ok(self.session.guide(first["plan_id"]))
         self.ok(self.session.execute(first["plan_id"]))
         self.assertEqual(self.code(self.session.execute(second["plan_id"])), "PLAN_UNKNOWN")
         self.assertEqual(self.code(self.session.guide("p-0000000000")), "PLAN_UNKNOWN")

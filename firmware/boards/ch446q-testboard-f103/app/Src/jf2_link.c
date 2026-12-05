@@ -98,7 +98,7 @@ static uint32_t boot_id(void)
 
 bool jf2_link_init(void)
 {
-  static const Jf2Hw hw = {NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms};
+  static const Jf2Hw hw = {NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms, NULL, NULL};
   /* DMA queues bytes from board_init() on, so a HELLO sent during the ~1 s
    * start-up glyphs waits in the ring */
   display_init();

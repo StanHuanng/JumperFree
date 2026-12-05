@@ -1,4 +1,4 @@
-"""JumperFree Host for local Agents: six tools over one per-conversation session."""
+"""JumperFree Host tools over one per-conversation session."""
 
 from .session import AgentSession, mock_opener, open_session
 from .tools import (

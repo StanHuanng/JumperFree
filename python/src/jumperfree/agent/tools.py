@@ -1,4 +1,4 @@
-"""The seven Agent tools. Each takes the session first; MCP binds it once per process.
+"""Agent tools. Each takes the session first; MCP binds it once per process.
 
 The Agent only names nets and nodes. It never picks crosspoints, BUS lines or
 switch registers: the router and the board firmware do that.
@@ -8,22 +8,31 @@ from __future__ import annotations
 
 from typing import Any
 
-from .session import AgentSession
+from .session import MAX_GUIDE_PINS, MAX_SIGNAL_EDITS, AgentSession
 
 INSTRUCTIONS = """\
 JumperFree Host: you control a jumper-free breadboard. You submit net intent only
 (a net name and its nodes). The Host routes it; the board firmware switches it.
 
-Fixed order for every change:
-1. plan_net_change (read-only) -> returns plan_id.
-2. Show the plan to the user (net, nodes) and wait for an explicit yes.
-3. guide_leds(plan_id): the board lights the clips. Tell the user, part by part,
-   which clips to use: row A = far side, row B = near side, column 1..24 from the left,
-   pin orientation, and the power order (board first, then the user circuit).
-4. Wait until the user says the parts are in place.
-5. execute_plan(plan_id).
-Never skip a step. Never invent node names: call describe_board. If a result has
-ok=false, quote error.code and stop; do not retry with changed arguments.
+Fast wiring workflow:
+1. Use plan_circuit(guide=true) for ordinary signal nets. Use plan_net_change
+   for power and ground, in separate steps and in safe power order.
+   Lighting needs no prior confirmation and changes no connection.
+2. If the user must place or check parts, report each pin, its lit Clip and LED
+   color with its orientation, then wait once for readiness. If independent
+   evidence confirms the exact placement, use the user's request as authorization
+   within its scope. Request approval for an unapproved power source or voltage.
+   In an empty-board test, confirm the positions and empty board.
+3. Use execute_plan(plan_id) while its guide is current.
+Call describe_board for the real Clip names. If planning rejects an intent
+before writing, use the reported error to replan within scope. Stop physical
+changes on unresolved writes or SESSION_LOST.
+Use exercise_signal_net for an authorized brief interruption of an existing
+ordinary signal. It measures before and during the break and restores the original
+route in one call. Use target-board readback for functional evidence.
+Whenever asking a user to inspect, plug or move a physical pin, first light that
+clip with guide_pins or guide_leds and report its pin label, clip and color. Use
+guide_pins for standalone placement or identification, even when no net exists.
 SESSION_LOST means the board opened every switch (lease, fault, reset or emergency
 stop): tell the user and stop; the Host must be restarted.
 For a supply or ground net (VCC, 3V3, GND of a module) pass current_ma, the load's
@@ -43,19 +52,31 @@ TOOL_DESCRIPTIONS = {
         "Read-only, no device I/O. Return the confirmed netlist of this session. After a "
         "failed change the state is unconfirmed (netlist=null)."),
     "plan_net_change": (
-        "Read-only dry run of create/modify/delete for one net: routes it and returns the "
-        "switch changes, affected nets and a plan_id. Changes nothing on the board. Show the "
-        "plan to the user and get a yes before guide_leds. For supply/ground nets pass "
+        "Plan create/modify/delete for one net. Returns a plan_id. Set guide=true to light "
+        "the plan now without changing connections. For supply/ground nets pass "
         "current_ma: the Host routes ceil(current_ma/15) BUS paths in parallel."),
+    "plan_circuit": (
+        "Plan a group of ordinary signal net edits together and get one plan_id for "
+        "one guide_leds and one execute_plan. Each edit names a net, its action, and "
+        "exact clip names for create or modify. Use plan_net_change separately for "
+        "supply, ground, or service channels. Set guide=true to also light it in this call."),
     "guide_leds": (
         "Light the board LEDs. With plan_id: show the netlist that plan would produce (one "
         "color per net, other clips dark) and return each net's clips with row and column, "
         "plus added_nodes the user must plug. Without plan_id: show the confirmed netlist. "
         "Never changes a switch."),
+    "guide_pins": (
+        "Light labelled physical pins for placement or inspection without creating nets. "
+        "Returns each label, clip, row/column and exact LED color name. Replaces the "
+        "previous guide. Use before asking the user to find or move specific pins."),
     "execute_plan": (
-        "Apply a plan: only a plan_id from plan_net_change for the current state that was "
-        "shown with guide_leds. Call it only after the user said the parts are in place. "
+        "Apply a plan: only a plan_id from plan_circuit or plan_net_change for the current state that was "
+        "shown by guide=true or guide_leds. Use placement evidence or one user confirmation. "
         "Errors: PLAN_UNKNOWN, PLAN_STALE (state changed, plan again), PLAN_NOT_GUIDED."),
+    "exercise_signal_net": (
+        "Temporarily open an ordinary signal created by plan_circuit, measure one member "
+        "Clip before and during the break, then restore its exact route. The user must "
+        "authorize interrupting the signal. Report the voltage and restoration result."),
     "all_open": (
         "Open every switch on the board and turn the LEDs off (the user's 'disconnect "
         "everything'). The session continues with an empty netlist."),
@@ -64,6 +85,11 @@ TOOL_DESCRIPTIONS = {
         "Uses the clip's own net path, or for a clip in no net a free BUS for the reading only; "
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
+    "scan_voltages": (
+        "Read a list of clips (or all clips) in one call without changing the netlist. "
+        "Use quick=true for preliminary placement reconnaissance. The result states "
+        "whether samples were coarse or settled. Confirm polarity and electrical limits "
+        "with measure_voltage. Near 2.5 V alone cannot prove a clip is free."),
 }
 
 
@@ -73,7 +99,7 @@ def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
 
 
 _PLAN_ID = {"type": "string", "pattern": "^p-[0-9a-f]{10}$",
-            "description": "plan_id returned by plan_net_change."}
+            "description": "plan_id returned by plan_circuit or plan_net_change."}
 
 TOOL_SCHEMAS = {
     name: {"name": name, "description": TOOL_DESCRIPTIONS[name], "inputSchema": schema}
@@ -91,15 +117,43 @@ TOOL_SCHEMAS = {
             "current_ma": {"type": "integer", "minimum": 1, "maximum": 100,
                            "description": ("Supply/ground nets only: the load's continuous current in mA. "
                                            "Omit for signal nets.")},
+            "guide": {"type": "boolean", "description": "Also light the validated plan."},
         }, ["action", "name"])),
+        ("plan_circuit", _schema({
+            "signal_changes": {
+                "type": "array", "minItems": 1, "maxItems": MAX_SIGNAL_EDITS,
+                "items": _schema({
+                    "action": {"type": "string", "enum": ["create", "modify", "delete"]},
+                    "name": {"type": "string", "minLength": 1},
+                    "nodes": {"type": "array", "minItems": 2, "items": {"type": "string"},
+                              "description": "Exact clip names for create or modify. Omit for delete."},
+                }, ["action", "name"]),
+            },
+            "guide": {"type": "boolean", "description": "Also light the validated plan."},
+        }, ["signal_changes"])),
         ("guide_leds", _schema({"plan_id": _PLAN_ID}, [])),
+        ("guide_pins", _schema({
+            "pins": {"type": "array", "minItems": 1, "maxItems": MAX_GUIDE_PINS,
+                     "items": _schema({
+                         "node": {"type": "string", "description": "Exact clip name."},
+                         "label": {"type": "string", "minLength": 1, "description": "Module and pin label."},
+                     }, ["node", "label"])},
+        }, ["pins"])),
         ("execute_plan", _schema({"plan_id": _PLAN_ID}, ["plan_id"])),
+        ("exercise_signal_net", _schema({
+            "name": {"type": "string", "minLength": 1, "description": "Confirmed signal net to interrupt briefly."},
+            "node": {"type": "string", "description": "Clip in that net to observe."},
+        }, ["name", "node"])),
         ("all_open", _schema({}, [])),
         ("measure_voltage", _schema({
             "node": {"type": "string", "description": "A clip name from describe_board, e.g. A3."},
             "window_ms": {"type": "integer", "minimum": 0, "maximum": 1000,
                           "description": "0 (default): one averaged reading. >0: also min/max over this time."},
         }, ["node"])),
+        ("scan_voltages", _schema({
+            "nodes": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
+            "quick": {"type": "boolean", "description": "Allow a firmware-accelerated coarse survey."},
+        }, [])),
     )
 }
 
@@ -113,16 +167,29 @@ def get_state(session: AgentSession) -> dict[str, Any]:
 
 
 def plan_net_change(session: AgentSession, action: str, name: str,
-                    nodes: list[str] | None = None, current_ma: int | None = None) -> dict[str, Any]:
-    return session.plan(action, name, nodes, current_ma)
+                    nodes: list[str] | None = None, current_ma: int | None = None,
+                    guide: bool = False) -> dict[str, Any]:
+    return session.plan(action, name, nodes, current_ma, guide)
+
+
+def plan_circuit(session: AgentSession, signal_changes: list[dict[str, Any]],
+                 guide: bool = False) -> dict[str, Any]:
+    return session.plan_circuit(signal_changes, guide)
 
 
 def guide_leds(session: AgentSession, plan_id: str | None = None) -> dict[str, Any]:
     return session.guide(plan_id)
 
+def guide_pins(session: AgentSession, pins: list[dict[str, str]]) -> dict[str, Any]:
+    return session.guide_pins(pins)
+
 
 def execute_plan(session: AgentSession, plan_id: str) -> dict[str, Any]:
     return session.execute(plan_id)
+
+
+def exercise_signal_net(session: AgentSession, name: str, node: str) -> dict[str, Any]:
+    return session.exercise_signal_net(name, node)
 
 
 def all_open(session: AgentSession) -> dict[str, Any]:
@@ -131,3 +198,7 @@ def all_open(session: AgentSession) -> dict[str, Any]:
 
 def measure_voltage(session: AgentSession, node: str, window_ms: int = 0) -> dict[str, Any]:
     return session.measure(node, window_ms)
+
+
+def scan_voltages(session: AgentSession, nodes: list[str] | None = None, quick: bool = False) -> dict[str, Any]:
+    return session.scan_voltages(nodes, quick)

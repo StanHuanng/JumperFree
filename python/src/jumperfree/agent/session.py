@@ -5,32 +5,40 @@ INFO, arms it (HELLO), sets a 5 s LEASE and sends PING every second under the
 same lock as tool calls. If the Host dies, the firmware opens every switch when
 the lease expires. A normal close clears the LEDs and sends SW ALLOPEN.
 
-Planning is read-only. A change runs only from a plan_id that this session
-issued for the current state and that was shown on the LEDs first.
+Planning can optionally light the guide. A wiring change needs the current
+plan_id and its visible guide. A signal exercise uses the confirmed route.
 """
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..board import BoardProfile
+from ..board.led import TAG_PALETTE
 from ..core import JfError
 from ..core.geometry import geometry_for
 from ..host import DeviceClient, HostError
 from ..host.jf2_session import Jf2Session
 from ..host.mock_device import MockDevice
 from ..host.transport import Transport
-from ..service.control import ControlResult, ControlService
+from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
 
 LEASE_MS = 5000
 HEARTBEAT_S = 1.0
 MOCK_DEVICE_LABEL = "MockDevice"
+# A circuit can replace all 15 existing nets with 15 new ones.
+MAX_SIGNAL_EDITS = 30
+MAX_GUIDE_PINS = len(TAG_PALETTE)
+_VOLTAGE_NOTE = ("Input about 1 MOhm, range about -7.4..+5.5 V, not calibrated (expect a few percent error). "
+                 "An unconnected clip reads about 2.5 V.")
+_FLOATING_HINT = "The value alone cannot tell an open clip from a real 2.5 V."
 
 Opener = Callable[[], "tuple[Transport, str, dict[str, str]]"]
 
@@ -42,8 +50,12 @@ class _Plan:
     nodes: list[str] | None
     version: int
     current_ma: int | None = None
-    guided: bool = False
-    summary: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _SignalPlan:
+    batch: PreparedSignalBatch
+    version: int
 
 
 def _log(message: str) -> None:
@@ -70,7 +82,8 @@ class AgentSession:
         self._lost: HostError | None = None
         self._closed = False
         self._version = 0
-        self._plans: dict[str, _Plan] = {}
+        self._plans: dict[str, _Plan | _SignalPlan] = {}
+        self._shown_plan: str | None = None
         self._ping_seq = 0
         self._last_up: int | None = None
         self.startup_notes: list[str] = []
@@ -159,7 +172,7 @@ class AgentSession:
 
     def _mark_lost(self, error: HostError) -> None:
         self._lost = error
-        self._plans.clear()
+        self._invalidate_plans()
         if self._control is not None:
             self._control.mark_lost(error)
         _log(f"session lost: {error.code} {error.message}")
@@ -169,9 +182,9 @@ class AgentSession:
         with self._lock:
             try:
                 self._ensure()
+                return fn()
             except JfError as exc:
                 return self._error(operation, exc)
-            return fn()
 
     def _error(self, operation: str, error: JfError, **extra: Any) -> dict[str, Any]:
         result = ControlResult(False, operation, error=error, device=self._label).as_dict()
@@ -209,68 +222,150 @@ class AgentSession:
                            "parallel (about 100 / n Ohm). Signals must stay within -7 V..+5 V. Power the "
                            "board first, then the user circuit; power down in reverse order."),
             "measure": ({"tool": "measure_voltage", "range_v": [-7.4, 5.5], "input": "about 1 MOhm",
-                         "open_clip_reads_v": 2.5} if profile.geometry.measure else None),
+                           "open_clip_reads_v": 2.5, "quick_scan": self._client.supports_survey}
+                          if profile.geometry.measure else None),
             "lease_ms": self._lease_ms, "startup_notes": list(self.startup_notes),
-            "workflow": ["plan_net_change", "show the plan to the user and get a yes",
-                         "guide_leds(plan_id) and tell the user each part's clips (row, column)",
-                         "wait until the user says the parts are in place", "execute_plan(plan_id)"],
+            "workflow": ["plan_circuit(guide=true) for signals or plan_net_change(guide=true) for one net",
+                         "tell the user each pin's lit clip and color",
+                         "wait once if the user must place or verify parts", "execute_plan(plan_id)"],
         }
 
     def get_state(self) -> dict[str, Any]:
         return self._locked("query", lambda: self._control.query().as_dict())
 
     def plan(self, action: str, name: str, nodes: list[str] | None = None,
-             current_ma: int | None = None) -> dict[str, Any]:
+             current_ma: int | None = None, guide: bool = False) -> dict[str, Any]:
         def run() -> dict[str, Any]:
+            if type(guide) is not bool:
+                raise HostError("BAD_ARG", "guide must be a boolean")
             failure = _shape_error(self._label, "plan", action, name, nodes, current_ma)
             if failure is not None:
                 return failure
             result = self._control.plan(action, name, nodes, current_ma).as_dict()
             if result["ok"]:
-                result["plan_id"] = self._issue(action, name, nodes, result.get("plan", {}), current_ma)
-                result["next"] = ("Show this plan to the user and wait for a yes. Then call "
-                                  "guide_leds(plan_id) and tell the user where each part goes.")
+                plan_id = self._issue(action, name, nodes, current_ma)
+                return self._finish_plan(result, plan_id, guide)
             return result
         return self._locked("plan", run)
 
-    def guide(self, plan_id: str | None = None) -> dict[str, Any]:
+    def plan_circuit(self, signal_changes: list[dict[str, Any]], guide: bool = False) -> dict[str, Any]:
+        operation = "plan_circuit"
+
         def run() -> dict[str, Any]:
-            if plan_id is None:
-                return self._control.guide_leds().as_dict()
-            record = self._lookup(plan_id, "guide_leds")
-            if isinstance(record, dict):
-                return record
+            if type(guide) is not bool:
+                raise HostError("BAD_ARG", "guide must be a boolean")
+            if not isinstance(signal_changes, list) or not 1 <= len(signal_changes) <= MAX_SIGNAL_EDITS:
+                raise HostError("BAD_ARG", f"signal_changes must contain 1..{MAX_SIGNAL_EDITS} signal net edits")
+            names = set()
+            for change in signal_changes:
+                if (not isinstance(change, dict) or not {"action", "name"} <= change.keys()
+                        or change.keys() - {"action", "name", "nodes"}
+                        or (change.get("action") == "delete" and "nodes" in change)):
+                    raise HostError("BAD_ARG", "each edit needs action and name, and nodes for create or modify")
+                failure = _shape_error(self._label, operation, change["action"], change["name"], change.get("nodes"))
+                if failure is not None:
+                    return failure
+                name = change["name"]
+                if name in names:
+                    raise HostError("BAD_ARG", "edit a signal net only once per plan", net=name)
+                names.add(name)
+            batch = self._control.prepare_signal_batch(signal_changes)
+            key = json.dumps([operation, signal_changes, self._version], sort_keys=True)
+            plan_id = "p-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+            self._plans[plan_id] = _SignalPlan(batch, self._version)
+            result = {
+                "ok": True, "operation": operation, "device": self._label, "verified": False,
+                "signal_changes": deepcopy(signal_changes),
+            }
+            return self._finish_plan(result, plan_id, guide)
+
+        return self._locked(operation, run)
+
+    def _finish_plan(self, result: dict[str, Any], plan_id: str, guide: bool) -> dict[str, Any]:
+        result["plan_id"] = plan_id
+        if guide:
+            lights = self._show_plan(plan_id)
+            if not lights["ok"]:
+                lights["plan_id"] = plan_id
+                return lights
+            result.update(led=lights["led"], next=lights["next"])
+        else:
+            result["next"] = "Call guide_leds(plan_id) before giving physical directions or executing."
+        return result
+
+    def guide(self, plan_id: str | None = None) -> dict[str, Any]:
+        return self._locked("guide_leds", lambda: self._show_plan(plan_id))
+
+    def _show_plan(self, plan_id: str | None) -> dict[str, Any]:
+        if plan_id is None:
+            self._shown_plan = None
+            return self._control.guide_leds().as_dict()
+        record = self._lookup(plan_id, "guide_leds")
+        if isinstance(record, dict):
+            return record
+        self._shown_plan = None
+        if isinstance(record, _SignalPlan):
+            result = self._control.guide_signal_batch(record.batch).as_dict()
+            result["router"] = None
+        else:
             result = self._control.guide_leds(record.action, record.name, record.nodes,
                                               record.current_ma).as_dict()
-            if result["ok"]:
-                record.guided = True
-                result["plan_id"] = plan_id
-                result["next"] = ("Tell the user, part by part, which clips to use (row A = far side, "
-                                  "row B = near side, column from the left). Wait until the user says "
-                                  "everything is in place, then call execute_plan(plan_id).")
+        if result["ok"]:
+            self._shown_plan = plan_id
+            result["plan_id"] = plan_id
+            result["next"] = (
+                "Before asking the user to act, report each pin, lit Clip and current LED color. "
+                "Wait once for placement if needed. Use independent evidence for automatic placement "
+                "confirmation. For an empty-board test, confirm positions and that the board is empty."
+            )
+        return result
+
+    def guide_pins(self, pins: list[dict[str, str]]) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            if not isinstance(pins, list) or not 1 <= len(pins) <= MAX_GUIDE_PINS:
+                raise HostError("BAD_ARG", f"pins must contain 1..{MAX_GUIDE_PINS} labelled clips")
+            for pin in pins:
+                if (not isinstance(pin, dict) or pin.keys() != {"node", "label"}
+                        or any(not isinstance(value, str) or not value.strip() for value in pin.values())):
+                    raise HostError("BAD_ARG", "each pin needs a clip node and a non-empty label")
+            if len({pin["node"] for pin in pins}) != len(pins):
+                raise HostError("BAD_ARG", "guide each clip only once")
+            # Placement guidance replaces any plan the user could previously see.
+            self._shown_plan = None
+            result = self._control.guide_pins(pins).as_dict()
+            result["next"] = "Report each pin label, its lit Clip and LED color before asking the user to act."
             return result
-        return self._locked("guide_leds", run)
+
+        return self._locked("guide_pins", run)
 
     def execute(self, plan_id: str) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             record = self._lookup(plan_id, "execute_plan")
             if isinstance(record, dict):
                 return record
-            if not record.guided:
+            if self._shown_plan != plan_id:
                 return self._error("execute_plan", HostError(
-                    "PLAN_NOT_GUIDED", "show the plan on the LEDs (guide_leds) before executing it",
-                    plan_id=plan_id))
-            self._version += 1
-            self._plans.clear()
+                    "PLAN_NOT_GUIDED", "light this plan before executing it", plan_id=plan_id))
+            self._invalidate_plans()
+            if isinstance(record, _SignalPlan):
+                result = self._control.apply_signal_batch(record.batch).as_dict()
+                result["plan_id"] = plan_id
+                # The final netlist was already lit, so successful execution needs no LED command.
+                if result["netlist"] is not None:
+                    result["netlist"] = {"nets": [
+                        {"net": net["net"], "nodes": net["nodes"]} for net in result["netlist"]["nets"]
+                    ]}
+                if result["apply"] and result["apply"]["status"]:
+                    status = result["apply"]["status"]
+                    result["apply"]["status"] = {"epoch": status["epoch"], "state": status["state"]}
+                return result
             operation = {"create": self._control.create, "modify": self._control.modify,
                          "delete": self._control.delete}[record.action]
             args = ((record.name,) if record.action == "delete"
                     else (record.name, record.nodes, record.current_ma))
             result = operation(*args).as_dict()
             result["plan_id"] = plan_id
-            if result["ok"]:
-                # Keep the LEDs on the confirmed netlist so the board shows what is live.
-                self._control.guide_leds()
+            # The current guide is already the same netlist and colors.
             return result
         return self._locked("execute_plan", run)
 
@@ -278,45 +373,118 @@ class AgentSession:
         """Voltage on one clip (JF2 MEAS). Intent and the confirmed netlist do not change."""
         def run() -> dict[str, Any]:
             operation = "measure_voltage"
-            nodes = self._profile.nodes
-            if not isinstance(node, str) or node not in nodes:
-                return self._error(operation, HostError(
-                    "NODE_NOT_IN_TOPOLOGY", "unknown node; use a clip name from describe_board", node=node))
-            if nodes[node]["kind"] != "clip":
-                return self._error(operation, HostError(
-                    "NODE_NOT_MEASURABLE", "only clips can be measured", node=node))
+            clip = self._clip_data(node, self._profile.nodes)
             if type(window_ms) is not int or not 0 <= window_ms <= 1000:
                 return self._error(operation, HostError("BAD_ARG", "window_ms must be 0..1000"))
             if not self._client.geometry.measure:
                 return self._error(operation, HostError(
                     "UNSUPPORTED", "this board has no measurement front end"))
-            try:
-                reading = self._client.measure(nodes[node]["flip"], window_ms)
-            except JfError as exc:
-                return self._error(operation, exc)
-            netlist = self._control.query().as_dict().get("netlist") or {}
-            net = next((item["net"] for item in netlist.get("nets", []) if node in item["nodes"]), None)
-            volts = round(reading["mv"] / 1000, 3)
-            result = {
+            return {
                 "ok": True, "operation": operation, "device": self._label, "verified": False,
-                "node": node, "net": net, "volts": volts,
-                "min_volts": round(reading["min_mv"] / 1000, 3),
-                "max_volts": round(reading["max_mv"] / 1000, 3),
-                "samples": reading["samples"], "window_ms": window_ms,
-                "path": "temporary" if reading["temp"] else "net",
-                "note": ("Input about 1 MOhm, range about -7.4..+5.5 V, not calibrated (expect a few percent error). "
-                         "An unconnected clip reads about 2.5 V."),
+                **self._measure_clip(node, clip["flip"], window_ms, self._clip_nets()), "note": _VOLTAGE_NOTE,
             }
-            if 2.35 <= volts <= 2.65:
-                result["hint"] = ("This is also what an unconnected clip reads; the value alone cannot "
-                                  "tell an open clip from a real 2.5 V.")
-            return result
         return self._locked("measure_voltage", run)
+
+    def exercise_signal_net(self, name: str, node: str) -> dict[str, Any]:
+        """Sample a confirmed signal before and during a brief open, then restore it."""
+        operation = "exercise_signal_net"
+
+        def run() -> dict[str, Any]:
+            if not isinstance(name, str) or not name.strip():
+                raise HostError("INVALID_NET_ID", "net name must be a non-empty string")
+            if not self._client.geometry.measure:
+                raise HostError("UNSUPPORTED", "this board has no measurement front end")
+            clip = self._clip_data(node, self._profile.nodes)["flip"]
+            removed, restore = self._control.prepare_signal_exercise(name, node)
+            connected = self._measure_clip(node, clip, 0, {node: name})
+            self._invalidate_plans()
+            opened = self._control.apply_signal_batch(removed)
+            if not opened.ok:
+                return self._error(operation, opened.error, stage="disconnect", restored=False)
+
+            disconnected = None
+            read_error = None
+            try:
+                disconnected = self._measure_clip(node, clip, 0, {})
+            except JfError as exc:
+                if exc.code == "DEVICE_FAULT" or exc.details.get("device_code") == "SAFE_MODE":
+                    lost = HostError("SESSION_LOST", "board entered a fault or safe state", cause=exc.as_dict())
+                    self._mark_lost(lost)
+                    return self._error(operation, lost, stage="measurement", restored=False, connected=connected)
+                read_error = exc
+            # The restore has an exact target and uses the normal live epoch and
+            # shadow checks. A lost or faulted session cannot reclose the net.
+            restored = self._control.apply_signal_batch(restore)
+            samples = {"connected": connected, "disconnected": disconnected}
+            if not restored.ok:
+                return self._error(operation, restored.error, stage="restore", restored=False, **samples)
+            if read_error is not None:
+                return self._error(operation, read_error, stage="measurement", restored=True, **samples)
+            return {"ok": True, "operation": operation, "device": self._label, "verified": False,
+                    "restored": True, "net": name, **samples}
+
+        return self._locked(operation, run)
+
+    def scan_voltages(self, nodes: list[str] | None = None, quick: bool = False) -> dict[str, Any]:
+        """One MCP call for settled samples or an explicitly requested coarse survey."""
+        operation = "scan_voltages"
+
+        def run() -> dict[str, Any]:
+            if not self._client.geometry.measure:
+                raise HostError("UNSUPPORTED", "this board has no measurement front end")
+            if type(quick) is not bool:
+                raise HostError("BAD_ARG", "quick must be a boolean")
+            catalog = self._profile.nodes
+            selected = nodes
+            if selected is None:
+                selected = sorted(
+                    self._profile.led_map,
+                    key=lambda name: (catalog[name]["row"], catalog[name]["col"]),
+                )
+            if not isinstance(selected, list) or not 1 <= len(selected) <= self._profile.geometry.leds:
+                raise HostError("BAD_ARG", "nodes must be a non-empty list of clips on this board")
+            clips = [self._clip_data(node, catalog)["flip"] for node in selected]
+            if len(set(selected)) != len(selected):
+                raise HostError("BAD_ARG", "measure each clip only once per scan")
+            nets = self._clip_nets()
+            samples = []
+            coarse = quick and self._client.supports_survey
+            if coarse:
+                readings = self._client.survey(clips)
+                samples = [_voltage_reading(node, 0, nets, reading)
+                           for node, reading in zip(selected, readings)]
+            else:
+                for node, clip in zip(selected, clips):
+                    try:
+                        samples.append(self._measure_clip(node, clip, 0, nets))
+                    except JfError as exc:
+                        return self._error(operation, exc, measurements=samples, failed_node=node)
+            note = ("Short settling can shift readings. Use measure_voltage for polarity and acceptance checks."
+                    if coarse else _VOLTAGE_NOTE)
+            return {"ok": True, "operation": operation, "device": self._label, "verified": False,
+                    "measurements": samples, "mode": "coarse" if coarse else "settled", "note": note}
+
+        return self._locked(operation, run)
+
+    @staticmethod
+    def _clip_data(node: str, nodes: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(node, str) or node not in nodes:
+            raise HostError("NODE_NOT_IN_TOPOLOGY", "unknown node; use a clip name from describe_board", node=node)
+        if nodes[node]["kind"] != "clip":
+            raise HostError("NODE_NOT_MEASURABLE", "only clips can be measured", node=node)
+        return nodes[node]
+
+    def _clip_nets(self) -> dict[str, str]:
+        netlist = self._control.query().netlist or {}
+        return {node: net["net"] for net in netlist.get("nets", []) for node in net["nodes"]}
+
+    def _measure_clip(self, node: str, clip: int, window_ms: int, nets: dict[str, str]) -> dict[str, Any]:
+        reading = self._client.measure(clip, window_ms)
+        return _voltage_reading(node, window_ms, nets, reading)
 
     def all_open(self) -> dict[str, Any]:
         def run() -> dict[str, Any]:
-            self._version += 1
-            self._plans.clear()
+            self._invalidate_plans()
             client = self._client
             try:
                 client.led_batch({led: (0, 0, 0) for led in range(client.geometry.leds)})
@@ -339,18 +507,22 @@ class AgentSession:
         return self._locked("all_open", run)
 
     # -------------------------------------------------------------------- plans
-    def _issue(self, action: str, name: str, nodes: list[str] | None, summary: dict[str, Any],
-               current_ma: int | None = None) -> str:
+    def _invalidate_plans(self) -> None:
+        self._version += 1
+        self._plans.clear()
+        self._shown_plan = None
+
+    def _issue(self, action: str, name: str, nodes: list[str] | None, current_ma: int | None = None) -> str:
         key = json.dumps([action, name, nodes, current_ma, self._version], sort_keys=True)
         plan_id = "p-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
         self._plans[plan_id] = _Plan(action, name, None if action == "delete" else list(nodes),
-                                     self._version, current_ma, summary=summary)
+                                     self._version, current_ma)
         return plan_id
 
-    def _lookup(self, plan_id: object, operation: str) -> _Plan | dict[str, Any]:
+    def _lookup(self, plan_id: object, operation: str) -> _Plan | _SignalPlan | dict[str, Any]:
         if not isinstance(plan_id, str) or plan_id not in self._plans:
             return self._error(operation, HostError(
-                "PLAN_UNKNOWN", "no such plan for the current state; call plan_net_change again",
+                "PLAN_UNKNOWN", "no such plan for the current state; plan the changes again",
                 plan_id=plan_id))
         record = self._plans[plan_id]
         if record.version != self._version:
@@ -399,6 +571,21 @@ class AgentSession:
     @property
     def profile(self) -> BoardProfile | None:
         return self._profile
+
+
+def _voltage_reading(node: str, window_ms: int, nets: dict[str, str],
+                     reading: dict[str, int | bool]) -> dict[str, Any]:
+    volts = round(reading["mv"] / 1000, 3)
+    result = {
+        "node": node, "net": nets.get(node), "volts": volts,
+        "min_volts": round(reading["min_mv"] / 1000, 3),
+        "max_volts": round(reading["max_mv"] / 1000, 3),
+        "samples": reading["samples"], "window_ms": window_ms,
+        "path": "temporary" if reading["temp"] else "net",
+    }
+    if 2.35 <= volts <= 2.65:
+        result["hint"] = _FLOATING_HINT
+    return result
 
 
 def _shape_error(label: str, operation: str, action: object, name: object,

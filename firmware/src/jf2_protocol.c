@@ -142,12 +142,14 @@ static bool prevalidate(Jf2Device *d, const Jf2Request *r)
             min=2; max=2; required=2;
         }
         else if (!strcmp(cmd,"MEAS")) { min=3; max=3; required=6; }
+        else if (!strcmp(cmd,"SCAN")) { min=3; max=2+JF2_CLIPS; required=2; }
     } else if (!strcmp(cmd,"TXN")) {
         if (!strcmp(sub,"BEGIN")) { min=5; max=5; required=28; }
         else if (!strcmp(sub,"ADD")) { min=5; max=512; required=12; }
         else if (!strcmp(sub,"COMMIT")) { min=5; max=5; required=12; hex=16; }
         else if (!strcmp(sub,"ABORT") || !strcmp(sub,"QUERY")) { min=3; max=3; required=4; }
-    } else if ((!strcmp(cmd,"SW") && (!strcmp(sub,"STATUS") || !strcmp(sub,"TAGS") || !strcmp(sub,"ALLOPEN"))) ||
+    } else if ((!strcmp(cmd,"SW") && (!strcmp(sub,"STATUS") || !strcmp(sub,"TAGS") ||
+                                       !strcmp(sub,"SNAP") || !strcmp(sub,"ALLOPEN"))) ||
                (!strcmp(cmd,"FAULT") && (!strcmp(sub,"GET") || !strcmp(sub,"CLEAR")))) {
         min=2; max=2;
     } else if (!strcmp(cmd,"LED") && !strcmp(sub,"BATCH")) { min=3; max=512; required=4; }

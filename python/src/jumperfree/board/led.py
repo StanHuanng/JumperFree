@@ -44,6 +44,10 @@ TAG_PALETTE = (
     (255, 0, 255), (255, 255, 0), (255, 255, 255), (128, 0, 255), (0, 128, 255),
     (255, 64, 128), (128, 255, 0), (255, 96, 0), (0, 255, 128), (96, 96, 255),
 )
+TAG_COLOR_NAMES = (
+    "red", "green", "blue", "amber", "cyan", "magenta", "yellow", "white",
+    "violet", "sky blue", "pink", "lime", "orange", "mint", "periwinkle",
+)
 
 
 def compile_led_plan(

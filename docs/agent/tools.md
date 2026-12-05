@@ -13,7 +13,7 @@ holds no language model. Claude Code, Cursor and Codex use the same command; see
 
 | Layer | Does | Never does |
 | --- | --- | --- |
-| Agent | Names nets and nodes; follows plan → user yes → LED guide → wait → execute | Choose crosspoints or BUS lines, write switch registers |
+| Agent | Names nets and nodes; plans and lights, confirms placement when needed, then executes | Choose crosspoints or BUS lines, write switch registers |
 | Host (`jumperfree.agent` → `service` → `board`/`routing` → `host`) | Validates nodes, routes, compiles the SwitchPlan, sends JF2, keeps intent in memory | Persist state, run a model, serve HTTP |
 | Board firmware | Executes JF2 safely: all switches open at boot, on lease expiry, on faults; emergency stop resets the MCU | Accept switch commands outside JF2 transactions |
 
@@ -51,24 +51,61 @@ exit loses the session; there is no database.
 | --- | --- | --- | --- |
 | `describe_board` | – | connect only | board name, clips (row, column), service nodes and limits, capacity, `startup_notes` |
 | `get_state` | – | none | confirmed netlist, or `STATE_UNCONFIRMED` after a failed change |
-| `plan_net_change` | `action` create/modify/delete, `name`, `nodes` (not for delete), optional `current_ma` 1..100 (create/modify) | none | router candidate, `plan` summary (breaks, makes, disturbed nets; for create/modify `current_ma`, `parallel_paths`, `path_ohm_typical`, `max_ma`), `plan_id` |
+| `plan_net_change` | `action`, `name`, `nodes` (omit for delete), optional `current_ma` and `guide` | LED batch when `guide=true` | plan summary, `plan_id` and optional LED guide |
+| `plan_circuit` | `signal_changes`, an array of `{action, name, nodes}` edits (omit nodes for delete), optional `guide` | LED batch when `guide=true` | compiled circuit plan, `plan_id` and optional LED guide |
 | `guide_leds` | optional `plan_id` | one `LED BATCH` | planned (with `plan_id`) or confirmed netlist on the LEDs; `led.nets[].nodes[].where`, `added_nodes`, `removed_nodes` |
+| `guide_pins` | `pins`, an array of `{label, node}` | one `LED BATCH` | named physical pins with Clip, position, RGB and color name. This replaces the previous guide without changing the netlist. |
 | `execute_plan` | `plan_id` | one JF2 transaction | confirmed netlist and the device's apply report |
+| `exercise_signal_net` | `name` of an existing ordinary signal, `node` in the net | two measurements and two JF2 transactions | connected and disconnected voltages plus restore result |
 | `all_open` | – | `SW ALLOPEN`, `HELLO`, `LEASE` | empty netlist; the session continues |
 | `measure_voltage` | `node` (a clip), optional `window_ms` 0..1000 | one `JF2 MEAS` | `volts`, `min_volts`, `max_volts`, `samples`, `net` (or null), `path` net/temporary, `note`, `hint` near 2.5 V |
+| `scan_voltages` | optional `nodes` (defaults to all clips), optional `quick` (defaults to false) | one `JF2 SCAN` for a capable quick survey, otherwise one `JF2 MEAS` per clip | returns `mode=coarse` or `mode=settled`. Use `measure_voltage` to confirm polarity, voltages and any electrical limit. |
+
+When directing a user to a physical pin, light it first and report its pin name,
+Clip and latest reported LED color together. Use `guide_pins` for standalone
+placement or inspection and `guide_leds(plan_id)` for a planned connection. After
+standalone placement guidance, show the plan again before executing it.
 
 Every result is a JSON object with `ok`, `operation`, `netlist`, `router`, `error`,
 `apply`, `device` and `verified=false`. Error codes pass through unchanged.
 
+### Connect a group of signals
+
+Call `describe_board` to discover the exact Clip names. To preview two ordinary signal nets,
+send these arguments to `plan_circuit`:
+
+```json
+{
+  "guide": true,
+  "signal_changes": [
+    {"action": "create", "name": "SDA", "nodes": ["A1", "B1"]},
+    {"action": "create", "name": "SCL", "nodes": ["A2", "B2"]}
+  ]
+}
+```
+
+Report the lit positions and colors. If placement needs user action or verification,
+wait once for readiness. Confirm the test positions and empty board for an explicit
+empty-board test. Call `execute_plan` with the returned ID. The Host compiles the group once, sends both
+nets in one JF2 transaction and keeps the same LED guide. If another guide replaces it,
+show this plan again before executing it. Use `plan_net_change` separately for power, ground
+and service channels. The circuit result reports the firmware's reply. A functional
+check and any actual voltage readings need separate evidence.
+
+For a user-authorized signal interruption, call `exercise_signal_net` on a confirmed
+ordinary net created by `plan_circuit`. The Host prepares both steps before opening
+the net and restores the original route and tags. Both transactions use live validation.
+Measurements report voltage only. A failed restore reports the failure and cannot replay
+the test as a second attempt.
+
 ### Order is enforced by the Host
 
 - `plan_net_change` issues `plan_id` = hash of (action, name, nodes, current_ma, state version).
-- `guide_leds(plan_id)` marks that plan as shown.
+- `guide=true` and `guide_leds(plan_id)` mark the currently shown plan.
 - `execute_plan(plan_id)` runs only a known plan of the current state version that
   was shown: otherwise `PLAN_UNKNOWN`, `PLAN_STALE` or `PLAN_NOT_GUIDED`, with no
   device I/O. Any change (or `all_open`) makes every older plan invalid.
-- The user's confirmation itself cannot be checked by the Host; the Skill and the
-  MCP `instructions` require it.
+- The Agent enforces the user's authorization and checks placement evidence.
 
 ### Node rules (JumperFree mini)
 

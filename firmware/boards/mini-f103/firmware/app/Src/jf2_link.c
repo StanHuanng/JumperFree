@@ -23,6 +23,7 @@
 
 #define SUPPLY_CHECK_MS  500U
 #define MEAS_SETTLE_MS   30U     /* 1 MOhm input against a few nF of BUS */
+#define SURVEY_SETTLE_MS 2U      /* coarse localization only; use MEAS for final checks */
 #define MEAS_MAX_N       65535U
 
 static Jf2Device s_dev;
@@ -129,6 +130,27 @@ static bool hw_measure(void *ctx, uint8_t clip, uint16_t window_ms, Jf2Meas *m)
   return true;
 }
 
+static bool hw_survey(void *ctx, uint8_t clip, Jf2Meas *m)
+{
+  (void)ctx;
+  probe_ch_t p = { clip, 0U, false };
+  if (!ch_enabled() && !s_supply_bad)
+  {
+    ch_enable();
+  }
+  if (!scope_attach(&p, SVC_Y_MEAS_A))
+  {
+    return false;
+  }
+  int32_t vdda = adc_vdda_mv(adc_read(17U, 16U));
+  board_delay_ms(SURVEY_SETTLE_MS);
+  uint16_t raw = adc_read(0U, 16U);
+  scope_detach(&p, SVC_Y_MEAS_A);
+  m->mv = bus_mv(raw, vdda);
+  m->temp = p.temp;
+  return vdda > 0;
+}
+
 /* board_millis wraps after ~49 days; the core needs a monotonic 64-bit clock */
 static uint64_t hw_now_ms(void *ctx)
 {
@@ -181,7 +203,7 @@ static void check_supplies(void)
 
 void jf2_link_init(void)
 {
-  static const Jf2Hw hw = { NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms, hw_measure };
+  static const Jf2Hw hw = { NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms, hw_measure, hw_survey };
   (void)jf2_init(&s_dev, &hw, emit, NULL, boot_id(),
                  ((board_boot()->reset_flags & RCC_CSR_SFTRSTF) != 0U) ? JF2_RESET_SW : JF2_RESET_POR);
   s_supply_bad = false;

@@ -29,6 +29,7 @@ typedef struct
 
 void adc_init(void);
 uint16_t adc_read(uint32_t channel, uint32_t samples);
+int32_t adc_vdda_mv(uint16_t raw_vref);
 void adc_measure(adc_report_t *r);
 
 #ifdef __cplusplus

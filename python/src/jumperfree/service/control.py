@@ -7,7 +7,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..board import TAG_PALETTE, BoardProfile, compile_led_plan, compile_plan, net_tags, state_with_tags
+from ..board import TAG_PALETTE, BoardProfile, SwitchPlan, compile_led_plan, compile_plan, net_tags, state_with_tags
+from ..board.led import TAG_COLOR_NAMES
 from ..core import JfError
 from ..host import ApplyResult, DeviceClient, HostError
 from ..routing.steiner import (
@@ -64,6 +65,13 @@ class ControlResult:
         return data
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedSignalBatch:
+    switch_plan: SwitchPlan
+    candidate: dict[str, Any]
+    signal_nets: frozenset[str]
+
+
 class ControlService:
     """Own confirmed intent for one already-connected, initially empty MockDevice.
 
@@ -82,6 +90,7 @@ class ControlService:
         self._client = device_client
         self._profile = board_profile
         self._confirmed = crossbar_init_state(board_profile.topology)
+        self._signal_nets: frozenset[str] = frozenset()
         self._epoch = initial.epoch
         self._blocked = False
         self._unconfirmed = False
@@ -140,6 +149,9 @@ class ControlService:
             if error is not None:
                 return self._result(False, "guide_leds", router=router, error=error)
             source, state = "plan", candidate
+        return self._show_guidance(source, state)
+
+    def _show_guidance(self, source: str, state: dict[str, Any]) -> ControlResult:
         try:
             if self._profile.wire_board == "v01":
                 frames = compile_led_plan(state).frames
@@ -172,12 +184,31 @@ class ControlService:
         for name, tag in net_tags(state).items():
             members = state["nets"][name]["nodes"]
             nets.append({"net": name, "color": "%02x%02x%02x" % TAG_PALETTE[tag - 1],
+                         "color_name": TAG_COLOR_NAMES[tag - 1],
                          "nodes": [_describe(node, nodes[node]) for node in members]})
         return {
             "source": source, "count": count, "lit": len(frames), "nets": nets,
             "added_nodes": sorted(node for node in after if before.get(node) != after[node]),
             "removed_nodes": sorted(node for node in before if before[node] != after.get(node)),
         }
+
+    def guide_pins(self, pins: list[dict[str, str]]) -> ControlResult:
+        self._require_batch_state()
+        led_map = self._profile.led_map
+        if not led_map:
+            raise HostError("UNSUPPORTED", "this board profile has no named pin LEDs")
+        updates = dict.fromkeys(range(self._profile.geometry.leds), (0, 0, 0))
+        guide = []
+        for index, pin in enumerate(pins):
+            node = pin["node"]
+            if node not in led_map:
+                raise HostError("NODE_NOT_IN_TOPOLOGY", "use a clip with an LED from describe_board", node=node)
+            rgb = TAG_PALETTE[index]
+            updates[led_map[node]] = rgb
+            guide.append({"label": pin["label"], **_describe(node, self._profile.nodes[node]),
+                          "color": "%02x%02x%02x" % rgb, "color_name": TAG_COLOR_NAMES[index]})
+        count = self._client.led_batch(updates)
+        return self._result(True, "guide_pins", led={"count": count, "lit": len(guide), "pins": guide})
 
     def mark_lost(self, error: JfError) -> None:
         """The device session ended outside this service (lease expiry, fault, reboot,
@@ -244,6 +275,66 @@ class ControlService:
             "CONTROL_BLOCKED", "acknowledge_unresolved is required before further writes",
         ))
 
+    def prepare_signal_batch(self, changes: list[dict[str, Any]]) -> PreparedSignalBatch:
+        """Compile all requested signal edits against one confirmed state."""
+        self._require_batch_state()
+        candidate = self._confirmed
+        # Release edits first so that a clip can move between two edited nets.
+        for change in changes:
+            name = change["name"]
+            previous = self._confirmed["nets"].get(name, {})
+            nodes = [*previous.get("nodes", ()), *change.get("nodes", ())]
+            if previous.get("current_ma") is not None or any(
+                    self._profile.nodes.get(node, {}).get("kind") not in {"clip", None} for node in nodes):
+                raise HostError("SIGNAL_BATCH_ONLY", "use plan_net_change separately for power or service nets",
+                                net=name)
+            if change["action"] != "create":
+                candidate = crossbar_delete_net(candidate, name)
+        for change in changes:
+            if change["action"] != "delete":
+                candidate = crossbar_create_net(candidate, change["name"], change["nodes"])
+        plan = compile_plan(self._confirmed, candidate, self._profile, base_epoch=self._epoch)
+        edited = {change["name"] for change in changes}
+        signals = (self._signal_nets - edited) | {
+            change["name"] for change in changes
+            if change["action"] == "create"
+            or (change["action"] == "modify" and change["name"] in self._signal_nets)
+        }
+        return PreparedSignalBatch(plan, state_with_tags(candidate, plan.tags), signals)
+
+    def prepare_signal_exercise(self, name: str, node: str) -> tuple[PreparedSignalBatch, PreparedSignalBatch]:
+        """Prepare a bounded disconnect and exact restore before touching the board."""
+        self._require_batch_state()
+        if name not in self._signal_nets:
+            raise HostError("SIGNAL_EXERCISE_ONLY", "select a confirmed net created as an ordinary signal", net=name)
+        if node not in self._confirmed["nets"][name]["nodes"]:
+            raise HostError("NODE_NOT_IN_NET", "observe a Clip in the selected signal net", net=name, node=node)
+        if self._epoch > 0xFFFFFFFD:
+            raise HostError("EPOCH_MISMATCH", "two transactions require a fresh board session")
+        removed = self.prepare_signal_batch([{"action": "delete", "name": name}])
+        restore = compile_plan(removed.candidate, self._confirmed, self._profile,
+                               base_epoch=self._epoch + 1, restore_tags=net_tags(self._confirmed))
+        return removed, PreparedSignalBatch(restore, self._confirmed, self._signal_nets)
+
+    def _require_batch_state(self) -> None:
+        if self._all_opened:
+            raise self._reestablish_result("plan_circuit").error
+        if self._blocked:
+            raise self._blocked_result("plan_circuit").error
+        if self._unconfirmed:
+            raise HostError("STATE_UNCONFIRMED", "start a fresh session before using a circuit plan")
+
+    def guide_signal_batch(self, batch: PreparedSignalBatch) -> ControlResult:
+        self._require_batch_state()
+        return self._show_guidance("plan", batch.candidate)
+
+    def apply_signal_batch(self, batch: PreparedSignalBatch) -> ControlResult:
+        self._require_batch_state()
+        result = self._apply_candidate("execute_plan", None, batch.switch_plan, batch.candidate)
+        if result.ok:
+            self._signal_nets = batch.signal_nets
+        return result
+
     def _candidate(self, operation: str, net_id: str, nodes: list[str] | None,
                    current_ma: int | None = None):
         """Return (router, plan, candidate, error); the confirmed state is never mutated."""
@@ -293,6 +384,13 @@ class ControlService:
         if error is not None:
             return self._result(False, operation, router=router, error=error)
 
+        result = self._apply_candidate(operation, router, plan, candidate)
+        if result.ok:
+            self._signal_nets -= {net_id}
+        return result
+
+    def _apply_candidate(self, operation: str, router: dict[str, Any] | None,
+                         plan: SwitchPlan, candidate: dict[str, Any]) -> ControlResult:
         result = self._client.apply(plan)
         if not result.ok:
             if (result.kind in {"unresolved", "timeout", "transport"}

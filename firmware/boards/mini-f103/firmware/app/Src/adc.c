@@ -55,6 +55,11 @@ static int32_t to_mv(uint16_t raw, int32_t vdda_mv)
   return ((int32_t)raw * vdda_mv + 2047) / 4095;
 }
 
+int32_t adc_vdda_mv(uint16_t raw_vref)
+{
+  return raw_vref ? VREFINT_MV * 4095 / (int32_t)raw_vref : 0;
+}
+
 void adc_measure(adc_report_t *r)
 {
   r->raw_vref = adc_read(17U, 32U);
@@ -64,7 +69,7 @@ void adc_measure(adc_report_t *r)
   r->raw_ma   = adc_read(0U, 32U);
   r->raw_mb   = adc_read(5U, 32U);
 
-  r->vdda_mv = (r->raw_vref != 0U) ? (VREFINT_MV * 4095 / (int32_t)r->raw_vref) : 0;
+  r->vdda_mv = adc_vdda_mv(r->raw_vref);
   r->v5_mv   = 2 * to_mv(r->raw_v5, r->vdda_mv);
   r->ver_mv  = to_mv(r->raw_ver, r->vdda_mv);
   r->ma_mv   = to_mv(r->raw_ma, r->vdda_mv);

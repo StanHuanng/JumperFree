@@ -119,6 +119,7 @@ def state_crosspoints_from_shadow(
 
 def compile_plan(
     old: dict[str, Any], new: dict[str, Any], prof: BoardProfile, *, base_epoch: int = 0,
+    restore_tags: Mapping[str, int] | None = None,
 ) -> SwitchPlan:
     for state in (old, new):
         if isinstance(state, dict) and isinstance(state.get("nets"), dict) and len(state["nets"]) > 15:
@@ -129,9 +130,14 @@ def compile_plan(
         raise PlanError("PLAN_TOPOLOGY_MISMATCH", "新旧状态的拓扑不一致")
     old_points = _points(old, prof)
     previous = net_tags(old)
-    # Surviving nets retain tags; input new.meta.tags cannot override that contract.
-    tags = {name: previous[name] for name in sorted(new["nets"]) if name in previous}
-    tagged_new = state_with_tags(new, net_tags({"nets": new["nets"], "meta": {"tags": tags}}))
+    # Surviving nets retain tags. A controlled restore can supply the original tags
+    # for the temporarily removed nets, so LEDs and the entire shadow match.
+    retained = {name: previous[name] for name in sorted(new["nets"]) if name in previous}
+    if restore_tags is None:
+        restore_tags = net_tags({"nets": new["nets"], "meta": {"tags": retained}})
+    elif any(restore_tags.get(name) != tag for name, tag in retained.items()):
+        raise PlanError("BAD_ARG", "restore cannot change the tags of existing nets")
+    tagged_new = state_with_tags(new, restore_tags)
     tags = tagged_new["meta"]["tags"]
     new_points = _points(tagged_new, prof)
     breaks = tuple(SwitchOp(xp, False, tag) for xp, (name, tag) in sorted(old_points.items())

@@ -170,7 +170,7 @@ hal_status_t jf2_link_init(hal_uart_handle_t *uart)
     return status;
   }
 
-  static const Jf2Hw hw = {NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms};
+  static const Jf2Hw hw = {NULL, hw_set_crosspoint, hw_all_open, hw_set_led, hw_now_ms, NULL, NULL};
   ch446q_init();
   hw_all_open(NULL);
   if (!jf2_init(&s_dev, &hw, emit, NULL, boot_id(), JF2_RESET_POR))

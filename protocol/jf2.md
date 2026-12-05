@@ -68,6 +68,17 @@ C 核心的 mini 行为由 `firmware/host_test/core_tests_mini.c` 覆盖（`make
 - 前端（JumperFree mini）：Vadc = 0.2545 × Vbus + 0.5758 × VDDA，输入约 1 MΩ，量程约 −7.4..+5.5 V；VDDA 由 VREFINT 求出，未校准，误差约几个百分点。悬空的 Clip 读约 2.5 V。temp=1 的临时开关会把该 Clip 短时接到 BUS 的几 nF 电容上。
 - 命令同步执行，最长约 window_ms + 40 ms；主机对 MEAS 不重发，超时取 0.5 s + window_ms。
 
+### SCAN 与 SW SNAP
+
+- `scan` 能力提供 `SCAN nonce clip...`。nonce 是 uint32，Clip 非重复，按请求顺序返回
+  `SCAN nonce values=mv:temp,mv:temp,...`。需 ARMED 且无暂存事务。Mini 每点使用短稳定时间，
+  仅用于初步定位。需要核对电压限值、极性和边界时使用原有 `MEAS`。每点测量后撤掉临时通路，
+  逐点检查租约。失败时返回错误，Host 不自动重发。
+- `snap` 能力提供 `SW SNAP`。一次返回 epoch、crc、state 和完整影子的稀疏表示。
+  `sparse=-` 表示全零，否则按字节偏移升序，每条由 3 个小写十六进制偏移字符与 2 个小写十六进制
+  数据字符组成，省略零字节。Host 重建全部位图和 tag 并核对 CRC。若帧装不下，板返回
+  `SNAP_TOO_LARGE`，Host 使用 `SW STATUS / TAGS / STATUS`。
+
 ## 状态、会话、时间与故障
 
 启动：SAFE、空影子、epoch=0、LED 全零、无事务/缓存/HELLO，默认租约为 0。boot 是八位小写 hex。Python 的 `seed=0` 默认配合 `random.Random(seed).getrandbits(32)`；同 seed 的完整重启序列可重现。每次重启生成新值，时间从该次启动重新计算。C 自行产生 boot，向量将它视为易变字段。`reset_cause` 初始可注入 `por/iwdg/sw`。iwdg 启动锁存 WDT_RESET；活跃 HW 源在重启后仍锁存 HW_FAULT。

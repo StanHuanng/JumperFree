@@ -178,9 +178,59 @@ static bool require_session(Jf2Device *d)
 
 static void info(Jf2Device *d)
 {
-    jf2_append(d,"fw=0.1.0 proto=2 caps=led,sw,txn,lease%s chips=%u board=" JF2_BOARD " boot=%08" PRIx32
-               " epoch=%" PRIu64 " state=%s reset=%s",d->hw.measure ? ",meas" : "",JF2_CHIPS,d->boot,d->epoch,
+    jf2_append(d,"fw=0.1.0 proto=2 caps=led,sw,txn,lease%s%s%s chips=%u board=" JF2_BOARD " boot=%08" PRIx32
+               " epoch=%" PRIu64 " state=%s reset=%s",d->hw.measure ? ",meas" : "",
+               d->hw.survey ? ",scan" : "",JF2_X_SHARED ? ",snap" : "",JF2_CHIPS,d->boot,d->epoch,
                mode_name(d->mode),reset_name(d->reset_cause));
+}
+
+#if JF2_X_SHARED
+static bool sparse_snapshot(Jf2Device *d)
+{
+    unsigned nonzero=0;
+    for (unsigned i=0; i<JF2_SHADOW_BYTES; ++i) nonzero+=d->live.bytes[i]!=0;
+    /* Leave room for epoch, CRC, state, fault flags and LF. Dense states still
+     * have the full STATUS/TAGS interface. */
+    if (5u*nonzero+100u>JF2_TX_MAX)
+        return jf2_error(d,"SNAP_TOO_LARGE","use STATUS and TAGS");
+    jf2_append(d,"JF2 OK SW SNAP epoch=%" PRIu64 " crc=%08" PRIx32 " state=%s sparse=",
+               d->epoch,jf2_crc32(d->live.bytes,JF2_SHADOW_BYTES,0),mode_name(d->mode));
+    if (!nonzero) jf2_append(d,"-");
+    for (unsigned i=0; i<JF2_SHADOW_BYTES; ++i) {
+        if (d->live.bytes[i]) jf2_append(d,"%03x%02x",i,(unsigned)d->live.bytes[i]);
+    }
+    return true;
+}
+#endif
+
+static bool survey(Jf2Device *d, const Jf2Request *r)
+{
+    if (!d->hw.survey) return jf2_error(d,"UNSUPPORTED","no quick sensing hardware");
+    if (!require_session(d)) return false;
+    if (d->mode==JF2_STAGING) return jf2_error(d,"BUSY","transaction open");
+    uint64_t seen=0;
+    uint8_t clips[JF2_CLIPS];
+    for (size_t i=2; i<r->count; ++i) {
+        uint32_t clip;
+        if (!jf2_uint(d,jf2_token(r,i),&clip)) return false;
+        if (clip>=JF2_CLIPS || (seen & (UINT64_C(1)<<clip)))
+            return jf2_error(d,"BAD_ARG","invalid or duplicate scan clip");
+        seen|=UINT64_C(1)<<clip;
+        clips[i-2]=(uint8_t)clip;
+    }
+    jf2_append(d,"JF2 OK SCAN %s values=",jf2_token(r,1));
+    for (size_t i=0; i<r->count-2; ++i) {
+        Jf2Meas m={0};
+        bool ok=d->hw.survey(d->hw.ctx,clips[i],&m);
+        jf2_poll(d);
+        if (!ok || d->mode==JF2_SAFE) {
+            d->tx_len=0;
+            if (d->mode==JF2_SAFE) return jf2_error(d,"SAFE_MODE","scan interrupted by safe state");
+            return jf2_error(d,"BUSY","no free BUS");
+        }
+        jf2_append(d,"%s%" PRId32 ":%u",i ? "," : "", m.mv, m.temp ? 1u : 0u);
+    }
+    return true;
 }
 
 static void result_info(Jf2Device *d, const Jf2Result *r)
@@ -352,6 +402,9 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
     }
     if (!strcmp(cmd,"SW")) {
         if (!strcmp(sub,"ALLOPEN")) { safe(d,0); jf2_append(d,"JF2 OK SW ALLOPEN"); return true; }
+#if JF2_X_SHARED
+        if (!strcmp(sub,"SNAP")) return sparse_snapshot(d);
+#endif
         if (!strcmp(sub,"STATUS")) {
             jf2_append(d,"JF2 OK SW STATUS epoch=%" PRIu64 " crc=%08" PRIx32,d->epoch,jf2_crc32(d->live.bytes,JF2_SHADOW_BYTES,0));
             for (unsigned c=0; c<JF2_CHIPS; ++c) {
@@ -429,6 +482,7 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
                    value,m.mv,m.min_mv,m.max_mv,(unsigned)m.samples,(unsigned)m.bus,m.temp ? 1u : 0u);
         return true;
     }
+    if (!strcmp(cmd,"SCAN")) return survey(d,r);
     if (!strcmp(cmd,"TXN") && (!strcmp(sub,"BEGIN") || !strcmp(sub,"ADD") || !strcmp(sub,"COMMIT") || !strcmp(sub,"ABORT") || !strcmp(sub,"QUERY")))
         return transaction(d,r);
     return jf2_error(d,"UNSUPPORTED","unknown command");

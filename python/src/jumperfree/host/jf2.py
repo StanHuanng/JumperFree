@@ -52,10 +52,10 @@ def encode_jf2(cmd_tokens: Iterable[str]) -> bytes:
         ("TXN", "BEGIN"): (5, 5), ("TXN", "ADD"): (5, 512),
         ("TXN", "COMMIT"): (5, 5), ("TXN", "ABORT"): (3, 3),
         ("TXN", "QUERY"): (3, 3), ("SW", "STATUS"): (2, 2),
-        ("SW", "TAGS"): (2, 2), ("SW", "ALLOPEN"): (2, 2),
+        ("SW", "TAGS"): (2, 2), ("SW", "SNAP"): (2, 2), ("SW", "ALLOPEN"): (2, 2),
         ("FAULT", "GET"): (2, 2), ("FAULT", "CLEAR"): (2, 2),
         ("LED", "BATCH"): (3, 512), ("CFG", "GET"): (3, 3),
-        ("CFG", "SET"): (4, 4), ("MEAS",): (3, 3),
+        ("CFG", "SET"): (4, 4), ("MEAS",): (3, 3), ("SCAN",): (3, 50),
     }.get(head if tokens[0] in _MULTI else tokens[:1])
     if arity is not None and not arity[0] <= len(tokens) <= arity[1]:
         raise HostError("BAD_FRAME", "incorrect argument count")
@@ -70,6 +70,8 @@ def encode_jf2(cmd_tokens: Iterable[str]) -> bytes:
         indices = (2, 3)
     elif head in (("TXN", "ABORT"), ("TXN", "QUERY"), ("LED", "BATCH")):
         indices = (2,)
+    elif tokens[0] == "SCAN":
+        indices = range(1, len(tokens))
     hex_indices = {2} if tokens[0] == "HELLO" else ({4} if head == ("TXN", "COMMIT") else set())
     for index, token in enumerate(tokens):
         if index in indices or (index not in hex_indices and re.fullmatch(r"[+-]?[0-9]+", token)):
