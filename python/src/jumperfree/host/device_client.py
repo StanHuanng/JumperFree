@@ -452,6 +452,24 @@ class DeviceClient:
                 raise HostError("MALFORMED_RESPONSE", "invalid fault mask")
             return _number(reply, "up"), int(fault, 16)
 
+    def settled_pair(self, first: int, second: int) -> list[dict[str, int | bool]]:
+        """Two isolated settled readings, valid only on the empty rev B matrix."""
+        with self._lock:
+            self._ready()
+            if (first == second or any(type(x) is not int or not 0 <= x < self._geometry.leds
+                                      for x in (first, second))):
+                raise HostError("BAD_ARG", "two distinct clip indexes required")
+            reply = self._session.request(("PAIR", str(first), str(second)))
+            _require_no_fault(reply)
+            result = []
+            for key in ("a", "b"):
+                value = reply.kv.get(key, "")
+                if not re.fullmatch(r"-?(?:0|[1-9][0-9]{0,5})", value):
+                    raise HostError("MALFORMED_RESPONSE", "invalid paired measurement")
+                mv = int(value)
+                result.append(dict(mv=mv, min_mv=mv, max_mv=mv, samples=1, temp=True))
+            return result
+
     def measure(self, clip: int, window_ms: int = 0) -> dict[str, int | bool]:
         """Send `MEAS clip window_ms`: voltage on one clip through the board's front end.
 

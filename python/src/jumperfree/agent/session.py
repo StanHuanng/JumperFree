@@ -26,7 +26,8 @@ from ..core.geometry import geometry_for
 from ..host import DeviceClient, HostError
 from ..host.jf2_session import Jf2Session
 from ..host.mock_device import MockDevice
-from ..host.transport import Transport
+from ..host.transport import Transport, SerialTransport
+from ..host.revb import RevB, RATES
 from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
 
@@ -56,6 +57,7 @@ class _Plan:
 class _SignalPlan:
     batch: PreparedSignalBatch
     version: int
+    key: str
 
 
 def _log(message: str) -> None:
@@ -84,6 +86,8 @@ class AgentSession:
         self._version = 0
         self._plans: dict[str, _Plan | _SignalPlan] = {}
         self._shown_plan: str | None = None
+        self._capture = None
+        self._pair = False
         self._ping_seq = 0
         self._last_up: int | None = None
         self.startup_notes: list[str] = []
@@ -124,6 +128,10 @@ class AgentSession:
             notes.append(f"cleared latched faults 0x{fault:x}")
             if left:
                 raise HostError("DEVICE_FAULT", "device has an active fault", faults=f"{left:x}")
+        self._pair = info.get("link") in ("revb63", "revb64") and profile.wire_board == "mini"
+        if self._pair and getattr(self, "_allow_fast", False) and isinstance(transport, SerialTransport):
+            transport.negotiate()
+            notes.append("4 Mbps CRC link")
         geometry = geometry_for(profile.wire_board)
         client = DeviceClient(transport, topology_id=profile.topology_id, board_id=profile.wire_board,
                               max_ops=profile.limits.max_ops, retries=0, geometry=geometry)
@@ -269,10 +277,16 @@ class AgentSession:
                 if name in names:
                     raise HostError("BAD_ARG", "edit a signal net only once per plan", net=name)
                 names.add(name)
-            batch = self._control.prepare_signal_batch(signal_changes)
             key = json.dumps([operation, signal_changes, self._version], sort_keys=True)
             plan_id = "p-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
-            self._plans[plan_id] = _SignalPlan(batch, self._version)
+            # Reuse only this session's exact, unexecuted intent. Matching
+            # the full key also avoids trusting the short, public plan ID.
+            record = self._plans.get(plan_id)
+            if isinstance(record, _SignalPlan) and record.key == key and record.version == self._version:
+                self._control.require_batch_state()
+            else:
+                batch = self._control.prepare_signal_batch(signal_changes)
+                self._plans[plan_id] = _SignalPlan(batch, self._version, key)
             result = {
                 "ok": True, "operation": operation, "device": self._label, "verified": False,
                 "signal_changes": deepcopy(signal_changes),
@@ -425,6 +439,49 @@ class AgentSession:
 
         return self._locked(operation, run)
 
+    def capture_signals(self, nodes: list[str], rate: int, frames: int = 1,
+                        raw: bool = False) -> dict[str, Any]:
+        """Two simultaneous analog inputs or a three-line rising-edge snapshot."""
+        def run():
+            if (not isinstance(nodes, list) or len(nodes) not in (2, 3)
+                    or type(raw) is not bool or type(rate) is not int or type(frames) is not int):
+                raise HostError("BAD_ARG", "expected two or three clips, integer rate and frames")
+            clips = [self._clip_data(n, self._profile.nodes) for n in nodes]
+            analog = len(nodes) == 2
+            if analog:
+                if rate not in RATES or not 1 <= frames <= 32:
+                    raise HostError("BAD_ARG", f"ADC rates {RATES}, 1..32 frames")
+                if self._clip_nets():
+                    raise HostError("MATRIX_BUSY", "ADC requires an empty matrix; routes unchanged")
+            elif len(set(nodes)) != 3 or not 100000 <= rate <= 6400000 or frames != 1:
+                raise HostError("BAD_ARG", "logic requires 3 distinct clips, 100000..6400000 Hz, one frame")
+            if (self._profile.wire_board != "mini" or not isinstance(self._transport, SerialTransport)
+                    or self._lease_ms < 4000):
+                raise HostError("UNSUPPORTED", "requires serial Mini rev B and lease >= 4000 ms")
+            pins = [("U" if c["row"] == "A" else "D") + str(c["col"]) for c in clips]
+            if self._capture is None:
+                self._capture = RevB(self._transport._serial, fast=self._transport.fast)
+            self.beat()
+            self._ensure()
+            rejected = []
+            for attempt in range(3):
+                try:
+                    data = self._capture.capture(pins, rate, frames, raw)
+                    break
+                except HostError as exc:
+                    if not analog or exc.code != "CAPTURE_INVALID" or attempt == 2:
+                        raise
+                    rejected.append(exc.message)
+                except (OSError, ValueError) as exc:
+                    raise HostError("TRANSPORT_ERROR", str(exc)) from exc
+                finally:
+                    self.beat()
+                    self._ensure()
+            return dict(ok=True, operation="capture_signals", nodes=nodes,
+                        mode="analog" if analog else "logic", rejected_attempts=rejected, **data)
+
+        return self._locked("capture_signals", run)
+
     def scan_voltages(self, nodes: list[str] | None = None, quick: bool = False) -> dict[str, Any]:
         """One MCP call for settled samples or an explicitly requested coarse survey."""
         operation = "scan_voltages"
@@ -454,7 +511,16 @@ class AgentSession:
                 samples = [_voltage_reading(node, 0, nets, reading)
                            for node, reading in zip(selected, readings)]
             else:
-                for node, clip in zip(selected, clips):
+                paired = self._pair and not nets
+                stop = len(clips) - len(clips) % 2 if paired else 0
+                for i in range(0, stop, 2):
+                    try:
+                        pair = self._client.settled_pair(*clips[i:i+2])
+                    except JfError as exc:
+                        return self._error(operation, exc, measurements=samples, failed_node=selected[i])
+                    samples.extend(_voltage_reading(node, 0, nets, reading)
+                                   for node, reading in zip(selected[i:i+2], pair))
+                for node, clip in zip(selected[stop:], clips[stop:]):
                     try:
                         samples.append(self._measure_clip(node, clip, 0, nets))
                     except JfError as exc:
@@ -615,7 +681,7 @@ def mock_opener(board: str = "mini", device: MockDevice | None = None) -> Opener
 
 def open_session(mode: str = "auto", port: str | None = None, *, board: str | None = None,
                  lease_ms: int = LEASE_MS, heartbeat_s: float | None = HEARTBEAT_S,
-                 serial_factory: Callable[..., Transport] | None = None) -> AgentSession:
+                 serial_factory: Callable[..., Transport] | None = None, fast: bool = True) -> AgentSession:
     """``mock`` (in-memory board, default mini) or ``serial``/``auto`` (``port`` or search)."""
     if mode == "mock":
         return AgentSession(mock_opener(board or "mini"), board=board, lease_ms=lease_ms,
@@ -626,5 +692,7 @@ def open_session(mode: str = "auto", port: str | None = None, *, board: str | No
         def opener() -> tuple[Transport, str, dict[str, str]]:
             transport, name, info = open_board(port, **kwargs)
             return transport, f"serial:{name}", info
-        return AgentSession(opener, board=board, lease_ms=lease_ms, heartbeat_s=heartbeat_s)
+        session = AgentSession(opener, board=board, lease_ms=lease_ms, heartbeat_s=heartbeat_s)
+        session._allow_fast = bool(fast and heartbeat_s and heartbeat_s <= 2 and serial_factory is None)
+        return session
     raise HostError("BAD_ARG", "mode must be mock, serial or auto")

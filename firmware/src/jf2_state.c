@@ -391,7 +391,11 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
         jf2_append(d,"JF2 OK HELLO "); info(d); jf2_append(d," nonce=%s",jf2_token(r,2)); return true;
     }
     if (!strcmp(cmd,"INFO")) {
-        jf2_append(d,"JF2 OK INFO "); info(d); jf2_append(d," brightness_cap=64 lease_default_ms=0 max_ops=256"); return true;
+        jf2_append(d,"JF2 OK INFO "); info(d); jf2_append(d," brightness_cap=64 lease_default_ms=0 max_ops=256");
+#ifdef JF2_MINI_REVB
+        if (d->hw.pair) jf2_append(d," link=revb64");
+#endif
+        return true;
     }
     if (!strcmp(cmd,"PING")) {
         jf2_append(d,"JF2 OK PING %s up=%" PRIu64,sub,d->hw.now_ms(d->hw.ctx)-d->boot_at); return true;
@@ -469,6 +473,24 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
         }
         jf2_append(d,"JF2 OK LED BATCH %" PRIu32,value); return true;
     }
+#ifdef JF2_MINI_REVB
+    if (!strcmp(cmd,"PAIR")) {
+        uint32_t other=0;
+        (void)jf2_uint(d,sub,&value);
+        (void)jf2_uint(d,jf2_token(r,2),&other);
+        if (!d->hw.pair) return jf2_error(d,"UNSUPPORTED","no second input");
+        if (!require_session(d)) return false;
+        if (d->mode!=JF2_ARMED) return jf2_error(d,"BUSY","transaction open");
+        if (value>=JF2_CLIPS || other>=JF2_CLIPS || value==other)
+            return jf2_error(d,"BAD_ARG","two distinct clips required");
+        int32_t a=0,b=0;
+        if (!d->hw.pair(d->hw.ctx,(uint8_t)value,(uint8_t)other,&a,&b))
+            return jf2_error(d,"BUSY","requires empty matrix");
+        jf2_append(d,"JF2 OK PAIR %" PRIu32 " %" PRIu32 " a=%" PRId32 " b=%" PRId32,
+                   value,other,a,b);
+        return true;
+    }
+#endif
     if (!strcmp(cmd,"MEAS")) {
         uint32_t window=0;
         (void)jf2_uint(d,sub,&value); (void)jf2_uint(d,jf2_token(r,2),&window);

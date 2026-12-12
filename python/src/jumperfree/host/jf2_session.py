@@ -75,7 +75,7 @@ class Jf2Session:
             ("PING",): 1, ("LEASE",): 1, ("SELFTEST",): 1,
             ("TXN", "BEGIN"): 1, ("TXN", "ADD"): 2, ("TXN", "COMMIT"): 1,
             ("TXN", "ABORT"): 1, ("TXN", "QUERY"): 1,
-            ("CFG", "GET"): 1, ("LED", "BATCH"): 1, ("MEAS",): 1, ("SCAN",): 1,
+            ("CFG", "GET"): 1, ("LED", "BATCH"): 1, ("MEAS",): 1, ("PAIR",): 2, ("SCAN",): 1,
         }.get(cmd, 0)
         expected = tokens[cmd_len:cmd_len + echoes]
         for _ in range(retries + 1):
@@ -112,6 +112,13 @@ class Jf2Session:
             chunk = (bounded_read(deadline, clock=self.clock, max_len=self.max_reply)
                      if bounded_read is not None else self.transport.readline())
             expired = self.clock() >= deadline
+            # Complete single replies dominate. Keep fragmented, overlong and
+            # coalesced input on the existing bounded resynchronisation path.
+            if (not line and not self._rx_discarding and len(chunk) <= self.max_reply
+                    and chunk.endswith(b"\n") and chunk.count(b"\n") == 1):
+                if not expired and self.clock() < deadline:
+                    yield chunk
+                continue
             for value in chunk:
                 if not self._rx_discarding:
                     line.append(value)

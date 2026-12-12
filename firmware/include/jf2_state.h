@@ -42,8 +42,20 @@ typedef struct {
     Jf2Transaction txn;
     Jf2Result results[JF2_RESULT_CAPACITY]; /* oldest first; OPEN is separate */
     uint8_t result_count, leds[JF2_CLIPS][3];
+#ifdef JF2_MINI_REVB
+    /* The Mini console owns the entire foreground during live_run.
+     * Only transient protocol scratch overlaps parity, never JF2 state. */
+    union {
+        struct {
+            uint8_t rx[JF2_FRAME_MAX + 1u];
+            char tx[JF2_TX_MAX + 1u];
+        };
+        uint32_t parity[390];
+    };
+#else
     uint8_t rx[JF2_FRAME_MAX + 1u];
     char tx[JF2_TX_MAX + 1u];
+#endif
     size_t rx_len, tx_len;
     bool rx_overflow;
     uint8_t route_stage, route_mask, route_index;
