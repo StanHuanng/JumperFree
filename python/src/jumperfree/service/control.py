@@ -193,7 +193,7 @@ class ControlService:
         }
 
     def guide_pins(self, pins: list[dict[str, str]]) -> ControlResult:
-        self._require_batch_state()
+        self.require_batch_state()
         led_map = self._profile.led_map
         if not led_map:
             raise HostError("UNSUPPORTED", "this board profile has no named pin LEDs")
@@ -277,15 +277,16 @@ class ControlService:
 
     def prepare_signal_batch(self, changes: list[dict[str, Any]]) -> PreparedSignalBatch:
         """Compile all requested signal edits against one confirmed state."""
-        self._require_batch_state()
+        self.require_batch_state()
         candidate = self._confirmed
+        catalog = self._profile.nodes
         # Release edits first so that a clip can move between two edited nets.
         for change in changes:
             name = change["name"]
             previous = self._confirmed["nets"].get(name, {})
             nodes = [*previous.get("nodes", ()), *change.get("nodes", ())]
             if previous.get("current_ma") is not None or any(
-                    self._profile.nodes.get(node, {}).get("kind") not in {"clip", None} for node in nodes):
+                    catalog.get(node, {}).get("kind") not in {"clip", None} for node in nodes):
                 raise HostError("SIGNAL_BATCH_ONLY", "use plan_net_change separately for power or service nets",
                                 net=name)
             if change["action"] != "create":
@@ -304,7 +305,7 @@ class ControlService:
 
     def prepare_signal_exercise(self, name: str, node: str) -> tuple[PreparedSignalBatch, PreparedSignalBatch]:
         """Prepare a bounded disconnect and exact restore before touching the board."""
-        self._require_batch_state()
+        self.require_batch_state()
         if name not in self._signal_nets:
             raise HostError("SIGNAL_EXERCISE_ONLY", "select a confirmed net created as an ordinary signal", net=name)
         if node not in self._confirmed["nets"][name]["nodes"]:
@@ -316,7 +317,7 @@ class ControlService:
                                base_epoch=self._epoch + 1, restore_tags=net_tags(self._confirmed))
         return removed, PreparedSignalBatch(restore, self._confirmed, self._signal_nets)
 
-    def _require_batch_state(self) -> None:
+    def require_batch_state(self) -> None:
         if self._all_opened:
             raise self._reestablish_result("plan_circuit").error
         if self._blocked:
@@ -325,11 +326,11 @@ class ControlService:
             raise HostError("STATE_UNCONFIRMED", "start a fresh session before using a circuit plan")
 
     def guide_signal_batch(self, batch: PreparedSignalBatch) -> ControlResult:
-        self._require_batch_state()
+        self.require_batch_state()
         return self._show_guidance("plan", batch.candidate)
 
     def apply_signal_batch(self, batch: PreparedSignalBatch) -> ControlResult:
-        self._require_batch_state()
+        self.require_batch_state()
         result = self._apply_candidate("execute_plan", None, batch.switch_plan, batch.candidate)
         if result.ok:
             self._signal_nets = batch.signal_nets

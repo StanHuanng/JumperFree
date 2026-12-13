@@ -142,6 +142,9 @@ static bool prevalidate(Jf2Device *d, const Jf2Request *r)
             min=2; max=2; required=2;
         }
         else if (!strcmp(cmd,"MEAS")) { min=3; max=3; required=6; }
+#ifdef JF2_MINI_REVB
+        else if (!strcmp(cmd,"PAIR")) { min=3; max=3; required=6; }
+#endif
         else if (!strcmp(cmd,"SCAN")) { min=3; max=2+JF2_CLIPS; required=2; }
     } else if (!strcmp(cmd,"TXN")) {
         if (!strcmp(sub,"BEGIN")) { min=5; max=5; required=28; }

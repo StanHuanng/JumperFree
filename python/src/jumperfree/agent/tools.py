@@ -85,6 +85,11 @@ TOOL_DESCRIPTIONS = {
         "Uses the clip's own net path, or for a clip in no net a free BUS for the reading only; "
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
+    "capture_signals": (
+        "Mini rev B lab6.2 through lab6.4. Two clips: dual ADC on empty matrix, Hz per channel "
+        "25000/50000/100000/125000/128000/500000/680851. Above 128000 frames have gaps "
+        "and statistics cover the last frame only. Three distinct clips: logic snapshot "
+        "100000..6400000 Hz triggered by first rising edge, one frame. Raw adds base64. recovered_frames lists CRC-verified parity repairs. ADC may reacquire twice after invalid transfers, reported in rejected_attempts."),
     "scan_voltages": (
         "Read a list of clips (or all clips) in one call without changing the netlist. "
         "Use quick=true for preliminary placement reconnaissance. The result states "
@@ -154,8 +159,19 @@ TOOL_SCHEMAS = {
             "nodes": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
             "quick": {"type": "boolean", "description": "Allow a firmware-accelerated coarse survey."},
         }, [])),
+        ("capture_signals", _schema({
+            "nodes": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "string"}},
+            "rate": {"type": "integer", "minimum": 25000, "maximum": 6400000},
+            "frames": {"type": "integer", "minimum": 1, "maximum": 32},
+            "raw": {"type": "boolean"},
+        }, ["nodes", "rate"])),
     )
 }
+
+
+def capture_signals(session: AgentSession, nodes: list[str], rate: int, frames: int = 1,
+                    raw: bool = False) -> dict[str, Any]:
+    return session.capture_signals(nodes, rate, frames, raw)
 
 
 def describe_board(session: AgentSession) -> dict[str, Any]:

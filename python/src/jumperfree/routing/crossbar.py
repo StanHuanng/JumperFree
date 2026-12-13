@@ -7,6 +7,7 @@ device-register, address, or transport details for a particular crossbar.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from .model import RouteError
@@ -137,21 +138,28 @@ def build_resource_graph(topology: object) -> ResourceGraph:
     """Build a deterministic undirected resource graph from ``topology``."""
 
     chips, attachments, links = _validated_parts(topology)
+    # Validate the mutable input every time. Cache only immutable, normalized
+    # electrical connectivity, never switch assignments or user state.
+    return _graph(tuple(chips.items()), tuple(attachments.items()), tuple(links))
+
+
+@lru_cache(maxsize=8)
+def _graph(chips: tuple, attachments: tuple, links: tuple[Edge, ...]) -> ResourceGraph:
     lines = {
         (chip, axis, line)
-        for chip, (x_count, y_count) in chips.items()
+        for chip, (x_count, y_count) in chips
         for axis, count in (("X", x_count), ("Y", y_count))
         for line in range(count)
     }
     crosspoints = {
         _edge((chip, "X", x_line), (chip, "Y", y_line))
-        for chip, (x_count, y_count) in chips.items()
+        for chip, (x_count, y_count) in chips
         for x_line in range(x_count)
         for y_line in range(y_count)
     }
-    attachment_edges = {_edge(node, endpoint) for node, endpoint in attachments.items()}
+    attachment_edges = {_edge(node, endpoint) for node, endpoint in attachments}
     vertices: set[Vertex] = set(lines)
-    vertices.update(attachments)
+    vertices.update(node for node, _ in attachments)
     edge_key = lambda item: (_vertex_key(item[0]), _vertex_key(item[1]))
     return ResourceGraph(
         vertices=tuple(sorted(vertices, key=_vertex_key)),

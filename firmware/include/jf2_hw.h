@@ -29,5 +29,9 @@ typedef struct {
     bool (*measure)(void *, uint8_t clip, uint16_t window_ms, Jf2Meas *);
     /* Coarse, short-settling sample for locating candidates, not for pass/fail limits. */
     bool (*survey)(void *, uint8_t clip, Jf2Meas *);
+#ifdef JF2_MINI_REVB
+    /* Two separate settled inputs on a free matrix. */
+    bool (*pair)(void *, uint8_t, uint8_t, int32_t *, int32_t *);
+#endif
 } Jf2Hw;
 #endif

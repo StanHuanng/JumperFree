@@ -45,7 +45,7 @@ class ServerTests(unittest.TestCase):
         listed = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual([t["name"] for t in listed["result"]["tools"]], [
             "describe_board", "get_state", "plan_net_change", "plan_circuit", "guide_leds", "guide_pins",
-            "execute_plan", "exercise_signal_net", "all_open", "measure_voltage", "scan_voltages"])
+            "execute_plan", "exercise_signal_net", "all_open", "measure_voltage", "scan_voltages", "capture_signals"])
         self.assertEqual(self.device.epoch, 0)  # listing never touches the board
 
     def test_no_tool_exposes_crosspoints_or_registers(self):
@@ -53,7 +53,7 @@ class ServerTests(unittest.TestCase):
             props = set(schema["inputSchema"]["properties"])
             # Net intent, plan ids, a load current and a node to measure: never a BUS or crosspoint.
             self.assertLessEqual(props, {"action", "name", "nodes", "plan_id", "current_ma", "node", "window_ms",
-                                         "signal_changes", "pins", "quick", "guide"})
+                                         "signal_changes", "pins", "quick", "guide", "rate", "frames", "raw"})
             self.assertFalse(schema["inputSchema"]["additionalProperties"])
 
     def test_bad_requests_are_protocol_errors(self):

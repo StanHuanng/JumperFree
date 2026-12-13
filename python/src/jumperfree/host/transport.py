@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import math
 import time
+import zlib
 from collections import deque
 from typing import Callable, Iterable, Protocol
 
@@ -76,7 +77,35 @@ class MockTransport:
 class SerialTransport:
     """Optional pyserial adapter with read/write timeouts in (0, 3600] seconds."""
 
-    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 1.0) -> None:
+    fast = False
+
+    @staticmethod
+    def envelope(payload: bytes) -> bytes:
+        return b"J%08x " % zlib.crc32(payload) + payload + b"\n"
+
+    @staticmethod
+    def unwrap(frame: bytes) -> bytes:
+        if (len(frame) < 12 or not frame.endswith(b"\n") or frame.count(b"\n") != 1
+                or frame[:10] != b"J%08x " % zlib.crc32(frame[10:-1])):
+            raise HostError("TRANSPORT_ERROR", "invalid high-speed frame CRC or framing")
+        return frame[10:]
+
+    def negotiate(self) -> None:
+        """Only called after the board advertises the revb63 transport."""
+        self.reset_input()
+        port = self._serial
+        try:
+            if hasattr(port, "set_buffer_size"):
+                port.set_buffer_size(rx_size=262144, tx_size=4096)
+            if port.write(b"JFAST4\n") != 7 or port.read(7) != b"JFAST4\n":
+                raise HostError("TRANSPORT_ERROR", "no fast-link acknowledgement")
+            port.baudrate = 4000000
+            self.fast = True
+            time.sleep(.006)
+        except OSError as exc:
+            raise HostError("TRANSPORT_ERROR", str(exc)) from exc
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 1.0, *, released: bool = False) -> None:
         try:
             valid_config = (
                 isinstance(port, str) and bool(port.strip())
@@ -99,8 +128,13 @@ class SerialTransport:
             ) from exc
         try:
             self._serial = serial.Serial(
-                port=port, baudrate=baudrate, timeout=timeout, write_timeout=timeout,
+                port=None if released else port, baudrate=baudrate, timeout=timeout, write_timeout=timeout,
             )
+            if released and not self._serial.is_open:
+                # Set modem output state before opening the Rev B boot lines.
+                self._serial.dtr = self._serial.rts = False
+                self._serial.port = port
+                self._serial.open()
         except OverflowError as exc:
             raise HostError("INVALID_SERIAL_CONFIG", str(exc)) from exc
         except (OSError, ValueError) as exc:
@@ -114,6 +148,11 @@ class SerialTransport:
 
     def write(self, data: bytes) -> int:
         try:
+            if self.fast:
+                if not data.endswith(b"\n") or data.count(b"\n") != 1:
+                    raise HostError("BAD_FRAME", "expected one LF-terminated request")
+                wire = self.envelope(data[:-1])
+                return len(data) if self._serial.write(wire) == len(wire) else 0
             return self._serial.write(data)
         except OverflowError as exc:
             raise HostError("INVALID_SERIAL_CONFIG", str(exc)) from exc
@@ -135,8 +174,11 @@ class SerialTransport:
         不改写 pyserial 的 timeout：Windows 上每次改 timeout 都会重配串口并丢字节
         （JumperFree mini 实测撕裂应答）。返回值可含 LF 之后的字节，由 Jf2Session 逐行组帧。
         """
+        if self.fast:
+            max_len += 10
         line = bytearray()
         sleep = getattr(self, "_sleep", time.sleep)
+        delay = 0.00025
         try:
             while len(line) <= max_len:
                 remaining = deadline - clock()
@@ -144,15 +186,28 @@ class SerialTransport:
                     break
                 waiting = self._serial.in_waiting
                 if not waiting:
-                    sleep(min(0.001, remaining))
+                    sleep(min(delay, remaining))
+                    delay = min(0.001, delay * 2)
                     continue
                 chunk = self._serial.read(min(waiting, max_len + 1 - len(line)))
+                delay = 0.00025
                 line.extend(chunk)
                 if b"\n" in chunk:
                     break
+            if self.fast and line:
+                return self.unwrap(bytes(line))
             return bytes(line)
         except OverflowError as exc:
             raise HostError("INVALID_SERIAL_CONFIG", str(exc)) from exc
 
     def close(self) -> None:
-        self._serial.close()
+        try:
+            if self.fast:
+                self.reset_input()
+                self.write(b"JSLOW\n")
+                if self._serial.read(16) != self.envelope(b"JSLOW"):
+                    raise HostError("TRANSPORT_ERROR", "fast-link exit not acknowledged")
+                self.fast = False
+                self._serial.baudrate = 115200
+        finally:
+            self._serial.close()

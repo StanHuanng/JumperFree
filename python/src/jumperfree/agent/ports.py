@@ -22,7 +22,18 @@ def candidate_ports() -> list[str]:
     except ImportError as exc:
         raise HostError("SERIAL_UNAVAILABLE", "install pyserial (pip install jumperfree[host])") from exc
     ports = [port for port in list_ports.comports() if port.vid in BRIDGE_VIDS]
-    return [port.device for port in sorted(ports, key=lambda port: port.device)]
+    # CH342F exposes the target UART too. Never send a probe to SERIAL-B.
+    def priority(port):
+        if getattr(port, "pid", None) != 0x55D2:
+            return 1
+        desc = (getattr(port, "description", "") or "").upper()
+        location = getattr(port, "location", "") or ""
+        if "SERIAL-B" in desc or location.endswith(":x.2"):
+            return 2
+        return 0 if "SERIAL-A" in desc or location.endswith(":x.0") else 2
+
+    return [p.device for p in sorted(ports, key=lambda p: (priority(p), p.device))
+            if priority(p) < 2]
 
 
 def probe_info(transport: Transport, timeout: float = 0.5) -> dict[str, str]:
@@ -43,7 +54,8 @@ def open_board(port: str | None = None, *,
     tried: dict[str, str] = {}
     for name in names:
         try:
-            transport = serial_factory(name)
+            transport = (SerialTransport(name, released=True) if serial_factory is SerialTransport
+                         else serial_factory(name))
         except HostError as exc:
             if port not in (None, "auto"):
                 raise

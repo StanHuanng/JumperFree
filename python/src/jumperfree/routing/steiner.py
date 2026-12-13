@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import heapq
+from functools import lru_cache
 from collections import deque
 from typing import Any, Iterable, Mapping
 
@@ -57,6 +58,13 @@ def _crosspoint(value: object) -> tuple[str, int, int]:
     return value[0], value[1], value[2]
 
 
+@lru_cache(maxsize=8)
+def _resources(graph: ResourceGraph):
+    return (frozenset(v for v in graph.vertices if isinstance(v, str)),
+            frozenset(graph.exclusive_lines),
+            frozenset(_point(left, right) for left, right in graph.crosspoint_edges))
+
+
 def _validated_state(state: object) -> tuple[dict[str, Any], ResourceGraph]:
     if (
         not isinstance(state, dict)
@@ -71,9 +79,7 @@ def _validated_state(state: object) -> tuple[dict[str, Any], ResourceGraph]:
     except RouteError as exc:
         raise RouteError("INVALID_STATE", "crossbar state contains an invalid topology") from exc
 
-    known_nodes = {vertex for vertex in graph.vertices if isinstance(vertex, str)}
-    known_lines = set(graph.exclusive_lines)
-    known_crosspoints = {_point(left, right) for left, right in graph.crosspoint_edges}
+    known_nodes, known_lines, known_crosspoints = _resources(graph)
     _, fixed = _adjacency(graph)
     seen_nodes: set[str] = set()
     seen_lines: set[LineVertex] = set()
@@ -104,13 +110,14 @@ def _validated_state(state: object) -> tuple[dict[str, Any], ResourceGraph]:
         ):
             _invalid_state()
         line_set = set(lines)
-        connected = {vertex: list(neighbors) for vertex, neighbors in fixed.items()}
+        # Copy only the lists this net extends. Shared fixed edges are read-only.
+        connected = fixed.copy()
         for chip, x_line, y_line in crosspoints:
             left, right = (chip, "X", x_line), (chip, "Y", y_line)
             if left not in line_set or right not in line_set:
                 _invalid_state()
-            connected[left].append(right)
-            connected[right].append(left)
+            connected[left] = connected[left] + [right]
+            connected[right] = connected[right] + [left]
         reached = _fixed_closure([nodes[0]], connected, set())
         if reached != set(nodes) | line_set:
             _invalid_state()
@@ -131,6 +138,7 @@ def _point(left: Vertex, right: Vertex) -> tuple[str, int, int]:
     return left[0], axes["X"][2], axes["Y"][2]
 
 
+@lru_cache(maxsize=8)
 def _adjacency(graph: ResourceGraph) -> tuple[
     dict[Vertex, list[tuple[Vertex, int, tuple[str, int, int] | None]]],
     dict[Vertex, list[Vertex]],
