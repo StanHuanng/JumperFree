@@ -17,7 +17,12 @@ void jf2_append(Jf2Device *d, const char *format, ...)
 {
     va_list ap;
     va_start(ap, format);
+#if defined(JF2_MINI_REVC) && defined(__NEWLIB__) && !defined(__STRICT_ANSI__)
+    /* JF2 uses integers and strings only. Keep 64-bit integer formatting. */
+    int n = vsniprintf(d->tx + d->tx_len, sizeof d->tx - d->tx_len, format, ap);
+#else
     int n = vsnprintf(d->tx + d->tx_len, sizeof d->tx - d->tx_len, format, ap);
+#endif
     va_end(ap);
     /* All protocol responses have a statically bounded expansion <512. */
     assert(n >= 0 && (size_t)n < sizeof d->tx - d->tx_len);
@@ -104,7 +109,11 @@ static bool route_jf2(const uint8_t *p, size_t len)
 
 static void finish(Jf2Device *d, bool is2, bool success, bool has_fault)
 {
+#ifndef JF2_MINI_REVC
     if (is2 && success) d->lease_at = d->hw.now_ms(d->hw.ctx);
+#else
+    (void)success;
+#endif
     if (is2 && d->faults && !has_fault) jf2_append(d, " f=%" PRIx32, d->faults);
     jf2_append(d, "\n");
     d->emit(d->emit_ctx, (const uint8_t *)d->tx, d->tx_len);
@@ -142,7 +151,7 @@ static bool prevalidate(Jf2Device *d, const Jf2Request *r)
             min=2; max=2; required=2;
         }
         else if (!strcmp(cmd,"MEAS")) { min=3; max=3; required=6; }
-#ifdef JF2_MINI_REVB
+#if defined(JF2_MINI_REVB) || defined(JF2_MINI_REVC)
         else if (!strcmp(cmd,"PAIR")) { min=3; max=3; required=6; }
 #endif
         else if (!strcmp(cmd,"SCAN")) { min=3; max=2+JF2_CLIPS; required=2; }
@@ -160,8 +169,11 @@ static bool prevalidate(Jf2Device *d, const Jf2Request *r)
     else if (!strcmp(cmd,"CFG") && !strcmp(sub,"SET")) { min=4; max=4; }
     if (min && (r->count < min || r->count > max))
         return jf2_error(d,"BAD_FRAME","incorrect argument count");
-    for (size_t i=0; i<r->count; ++i) {
-        const char *p=jf2_token(r,i);
+    const char *p=r->body;
+    for (size_t i=0; i<r->count; ++i, p+=strlen(p)+1) {
+#ifdef JF2_MINI_REVC
+        if (!strcmp(cmd,"PWR") && !strcmp(sub,"PLAN") && i>=2) continue;
+#endif
         bool req = i < 5 && (required & (1u << i));
         bool exempt = i < 5 && (hex & (1u << i));
         uint32_t ignored;
@@ -240,6 +252,11 @@ void jf2_process_request(Jf2Device *d, const uint8_t *line, size_t len)
     else {
         r.body += 4; --r.count;
         success=prevalidate(d,&r) && jf2_dispatch(d,&r);
+#ifdef JF2_MINI_REVC
+        /* Status polling by an observer is not an owner heartbeat. */
+        if (success && d->lease_ms && !strcmp(jf2_token(&r,0),"PING"))
+            d->lease_at=d->hw.now_ms(d->hw.ctx);
+#endif
         has_fault=success && !strcmp(jf2_token(&r,0),"FAULT") &&
                   (!strcmp(jf2_token(&r,1),"GET") || !strcmp(jf2_token(&r,1),"CLEAR"));
     }

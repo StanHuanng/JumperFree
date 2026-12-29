@@ -20,11 +20,21 @@ build/mini/%.o: %.c $(HEADERS)
 build/%.o: %.c $(HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
-test: test-v01 test-mini
+test: test-v01 test-mini test-mini-startup
 test-v01: host
 	./build/jf2_host_test --self-test
 	./build/jf2_host_test ../protocol/vectors/*.vec
 test-mini: host-mini
 	./build/mini/jf2_host_test --self-test
+# Run the Mini controller on the host, including power-loss and LED handover tests.
+MINI_BOARD = boards/mini-revc
+MINI_CONTROLLER = src/jf2_protocol.c src/jf2_state.c src/jf2_crc.c \
+	$(addprefix $(MINI_BOARD)/,supervisor.c routing.c controller.c sense.c boot_light.c integration.c)
+.PHONY: test-mini-startup
+test-mini-startup: build/mini_startup_test
+	./build/mini_startup_test
+build/mini_startup_test: $(MINI_CONTROLLER) $(HEADERS) $(wildcard $(MINI_BOARD)/*.h)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) -DJF2_MINI_REVC $(CFLAGS) $(MINI_CONTROLLER) $(LDFLAGS) -o $@
 clean:
 	rm -rf build
