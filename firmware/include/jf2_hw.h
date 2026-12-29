@@ -1,6 +1,7 @@
 #ifndef JF2_HW_H
 #define JF2_HW_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* One voltage reading of a clip (JF2 MEAS). mv is the mean over the window,
@@ -29,6 +30,12 @@ typedef struct {
     bool (*measure)(void *, uint8_t clip, uint16_t window_ms, Jf2Meas *);
     /* Coarse, short-settling sample for locating candidates, not for pass/fail limits. */
     bool (*survey)(void *, uint8_t clip, Jf2Meas *);
+#ifdef JF2_MINI_REVC
+    /* Mandatory admission and completion interlock. Map is the logical
+     * chip-major switch bitmap. A rejection forces all outputs off. */
+    bool (*route_ok)(void *, const uint8_t *map);
+    bool (*request)(void *, const char *tokens, size_t count);
+#endif
 #ifdef JF2_MINI_REVB
     /* Two separate settled inputs on a free matrix. */
     bool (*pair)(void *, uint8_t, uint8_t, int32_t *, int32_t *);

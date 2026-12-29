@@ -12,6 +12,9 @@ void jf2_feed(Jf2Device *, const uint8_t *, size_t);
  * Do not submit the same frame to both entry points. */
 void jf2_process_request(Jf2Device *, const uint8_t *, size_t);
 void jf2_poll(Jf2Device *);
+#ifdef JF2_MINI_REVC
+void jf2_close_session(Jf2Device *);
+#endif
 void jf2_fault_hw(Jf2Device *, bool active);
 void jf2_interrupt_next_commit(Jf2Device *);
 /* Caller supplies a fresh boot. Any external captured TX queue is owned and

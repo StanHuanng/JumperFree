@@ -17,14 +17,30 @@
  *   mini: X0..15 = BUS0..15, wired to every chip = shared;
  *        Y is one clip (FLIP 8*chip+y) = private.
  *        Chip 6 = U307, the service chip: only y 6 (TEST_SRC, PB8 via 1.5k)
- *        and y 7 (SVC_GND) are legal. LED clip 0..47 = FLIP number. */
+ *        and y 7 (SVC_GND) are legal. LED clip 0..47 = FLIP number.
+ *   -DJF2_MINI_REVC selects mini geometry, reserves all of U307 and
+ *   requires a bounded signal lease. No power capability is advertised. */
+
+#ifdef JF2_MINI_REVC
+#ifdef JF2_MINI_REVB
+#error "Rev B and Rev C require different board drivers"
+#endif
+#ifndef JF2_PROFILE_MINI
+#define JF2_PROFILE_MINI
+#endif
+#endif
 
 #if defined(JF2_PROFILE_V01) && defined(JF2_PROFILE_MINI)
 #error "select one JF2 board profile"
 #endif
 
 #ifdef JF2_PROFILE_MINI
+#ifdef JF2_MINI_REVC
+#define JF2_BOARD "mini-revc"
+#define JF2_BRIGHTNESS_CAP 24u
+#else
 #define JF2_BOARD "mini"
+#endif
 #define JF2_CHIPS 7u
 #define JF2_XN 16u
 #define JF2_YN 8u
@@ -47,6 +63,9 @@
 #endif
 
 #define JF2_MAP_BYTES 16u /* 128 switches / 8 */
+#ifndef JF2_BRIGHTNESS_CAP
+#define JF2_BRIGHTNESS_CAP 64u
+#endif
 #define JF2_TAG_BYTES 64u /* 128 tag nibbles */
 #define JF2_TAG_BASE (JF2_CHIPS * JF2_MAP_BYTES)
 #define JF2_SHADOW_BYTES (JF2_CHIPS * (JF2_MAP_BYTES + JF2_TAG_BYTES))

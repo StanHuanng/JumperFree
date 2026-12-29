@@ -51,11 +51,18 @@ static void safe(Jf2Device *d, uint32_t fault)
 {
     abort_open(d);
     d->hw.all_open(d->hw.ctx);
+#ifdef JF2_MINI_REVC
+    d->lease_ms=0;
+#endif
     memset(&d->live,0,sizeof d->live);
     next_epoch(d);
     d->mode=JF2_SAFE;
     d->faults|=fault;
 }
+
+#ifdef JF2_MINI_REVC
+void jf2_close_session(Jf2Device *d) { safe(d,0); }
+#endif
 
 void jf2_poll(Jf2Device *d)
 {
@@ -93,6 +100,9 @@ bool jf2_init(Jf2Device *d, const Jf2Hw *hw, Jf2Emit emit, void *ctx,
 {
     if (!d || !hw || !emit || !hw->set_crosspoint || !hw->all_open || !hw->set_led || !hw->now_ms ||
         (cause!=JF2_RESET_POR && cause!=JF2_RESET_IWDG && cause!=JF2_RESET_SW)) return false;
+#ifdef JF2_MINI_REVC
+    if (!hw->route_ok) return false;
+#endif
     Jf2Hw binding=*hw; /* permit hw to refer to storage inside d */
     memset(d,0,sizeof *d);
     d->hw=binding; d->emit=emit; d->emit_ctx=ctx;
@@ -144,7 +154,9 @@ static bool parse_op(const char *s, Jf2Op *op)
         p=small_uint(p+1,JF2_YN-1u,'@',&y); if (!p) return false;
         if (!small_uint(p+1,15u,'\0',&tag) || tag==0) return false;
     }
-#ifdef JF2_SVC_CHIP
+#ifdef JF2_MINI_REVC
+    if (c==JF2_SVC_CHIP) return false;
+#elif defined(JF2_SVC_CHIP)
     if (c==JF2_SVC_CHIP && y!=JF2_SVC_Y_TEST && y!=JF2_SVC_Y_GND) return false;
 #endif
     *op=(Jf2Op){(uint8_t)c,(uint8_t)x,(uint8_t)y,(uint8_t)tag};
@@ -178,10 +190,18 @@ static bool require_session(Jf2Device *d)
 
 static void info(Jf2Device *d)
 {
+#ifdef JF2_MINI_REVC
+    jf2_append(d,"fw=0.6.0-rc3 proto=2 caps=led,sw,txn,lease%s%s%s%s chips=%u board=" JF2_BOARD " boot=%08" PRIx32
+               " epoch=%" PRIu64 " state=%s reset=%s",d->hw.request ? ",meas,scan" : "",d->hw.measure ? ",meas" : "",
+#else
     jf2_append(d,"fw=0.1.0 proto=2 caps=led,sw,txn,lease%s%s%s chips=%u board=" JF2_BOARD " boot=%08" PRIx32
                " epoch=%" PRIu64 " state=%s reset=%s",d->hw.measure ? ",meas" : "",
+#endif
                d->hw.survey ? ",scan" : "",JF2_X_SHARED ? ",snap" : "",JF2_CHIPS,d->boot,d->epoch,
                mode_name(d->mode),reset_name(d->reset_cause));
+#ifdef JF2_MINI_REVC
+    if (d->hw.request) jf2_append(d," ext=power,meas,scan,pair,capture,mon,bootled");
+#endif
 }
 
 #if JF2_X_SHARED
@@ -264,6 +284,9 @@ static bool valid_target(Jf2Device *d)
     for (unsigned c=0; c<JF2_CHIPS; ++c) for (unsigned x=0; x<JF2_XN; ++x) for (unsigned y=0; y<JF2_YN; ++y) {
         unsigned bit=x*8+y;
         if (closed(&d->target,c,bit)) {
+#ifdef JF2_MINI_REVC
+            if (Y_OWNER(c,y)) return jf2_error(d,"SAFETY_SHORT","one signal BUS per clip");
+#endif
             uint8_t tag=jf2_shadow_tag(&d->target,c,bit);
             if ((X_OWNER(c,x) && X_OWNER(c,x)!=tag) || (Y_OWNER(c,y) && Y_OWNER(c,y)!=tag))
                 return jf2_error(d,"SAFETY_SHORT","line has different tags");
@@ -284,7 +307,7 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
     if (!strcmp(sub,"QUERY")) {
         const char *state=t->open && t->id==id ? "OPEN" : !res ? "UNKNOWN" : res->committed ? "COMMITTED" : "ABORTED";
         jf2_append(d,"JF2 OK TXN QUERY %" PRIu32 " result=%s",id,state);
-        if (!strcmp(state,"COMMITTED")) result_info(d,res);
+        if (res && res->committed && !(t->open && t->id==id)) result_info(d,res);
         return true;
     }
     if (!strcmp(sub,"COMMIT") && res && res->committed) {
@@ -299,6 +322,9 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
     }
     if (!require_session(d)) return false;
     if (!strcmp(sub,"BEGIN")) {
+#ifdef JF2_MINI_REVC
+        if (!d->lease_ms) return jf2_error(d,"SAFE_MODE","set LEASE before routing");
+#endif
         uint32_t base=0,count=0;
         (void)jf2_uint(d,jf2_token(r,3),&base); (void)jf2_uint(d,jf2_token(r,4),&count);
         if (count>256) return jf2_error(d,"TXN_TOO_LARGE","max_ops is 256");
@@ -322,12 +348,14 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
     if (!strcmp(sub,"ADD")) {
         size_t count=r->count-4;
         Jf2Op op;
-        for (size_t i=4; i<r->count; ++i)
-            if (!parse_op(jf2_token(r,i),&op)) return jf2_error(d,"BAD_ARG","invalid switch operation");
+        const char *first=jf2_token(r,4), *item=first;
+        for (size_t i=4; i<r->count; ++i, item+=strlen(item)+1)
+            if (!parse_op(item,&op)) return jf2_error(d,"BAD_ARG","invalid switch operation");
+        item=first;
         if (seq<t->frames) {
             if (count!=(unsigned)(t->boundary[seq+1]-t->boundary[seq])) return jf2_error(d,"TXN_SEQ_CONFLICT","ADD content changed");
-            for (size_t i=0; i<count; ++i) {
-                (void)parse_op(jf2_token(r,i+4),&op);
+            for (size_t i=0; i<count; ++i, item+=strlen(item)+1) {
+                (void)parse_op(item,&op);
                 const Jf2Op *old=&t->ops[t->boundary[seq]+i];
                 if (op.chip!=old->chip || op.x!=old->x || op.y!=old->y || op.tag!=old->tag)
                     return jf2_error(d,"TXN_SEQ_CONFLICT","ADD content changed");
@@ -335,7 +363,7 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
         } else {
             if (seq!=t->frames) return jf2_error(d,"TXN_SEQ_GAP","expected next sequence");
             if (t->count+count>256) return jf2_error(d,"TXN_TOO_LARGE","max_ops is 256");
-            for (size_t i=0; i<count; ++i) (void)parse_op(jf2_token(r,i+4),&t->ops[t->count+i]);
+            for (size_t i=0; i<count; ++i, item+=strlen(item)+1) (void)parse_op(item,&t->ops[t->count+i]);
             t->count=(uint16_t)(t->count+count); t->boundary[++t->frames]=t->count;
         }
         jf2_append(d,"JF2 OK TXN ADD %" PRIu32 " %" PRIu32,id,seq); return true;
@@ -346,6 +374,12 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
     if (seq!=t->frames || t->count!=t->declared || crc!=jf2_operations_crc(t->ops,t->count))
         return jf2_error(d,"TXN_CRC","frame count operation count or CRC differs");
     if (!valid_target(d)) return false;
+#ifdef JF2_MINI_REVC
+    if (!d->hw.route_ok(d->hw.ctx,d->target.bytes)) {
+        safe(d,4);
+        return jf2_error(d,"COMMIT_INTERRUPTED","route interlock denied");
+    }
+#endif
     if (d->interrupt_commit) {
         d->interrupt_commit=false; safe(d,2);
         return jf2_error(d,"COMMIT_INTERRUPTED","commit interrupted all open");
@@ -354,9 +388,25 @@ static bool transaction(Jf2Device *d, const Jf2Request *r)
     for (unsigned phase=0; phase<2; ++phase) for (unsigned i=0; i<t->count; ++i) {
         const Jf2Op *op=&t->ops[i];
         if ((op->tag!=0)!=(phase!=0)) continue;
+#ifdef JF2_MINI_REVC
+        /* Do not start another write on an expired lease. The driver must
+         * independently check the interrupt inhibit before pulsing STB. */
+        if (d->hw.now_ms(d->hw.ctx)-d->lease_at>=d->lease_ms) {
+            safe(d,1);
+            return jf2_error(d,"COMMIT_INTERRUPTED","lease expired before write");
+        }
+#endif
         d->hw.set_crosspoint(d->hw.ctx,op->chip,op->x,op->y,phase!=0);
         if (phase) ++closed_count; else ++opened;
     }
+#ifdef JF2_MINI_REVC
+    bool accepted=d->hw.route_ok(d->hw.ctx,d->target.bytes);
+    bool expired=d->hw.now_ms(d->hw.ctx)-d->lease_at>=d->lease_ms;
+    if (!accepted || expired) {
+        safe(d,(accepted ? 0u : 4u) | (expired ? 1u : 0u));
+        return jf2_error(d,"COMMIT_INTERRUPTED","interlock or lease lost during commit");
+    }
+#endif
     d->live=d->target; next_epoch(d); t->open=false; d->mode=JF2_ARMED;
     Jf2Result done={0};
     done.id=id; done.epoch=d->epoch; done.crc=jf2_crc32(d->live.bytes,JF2_SHADOW_BYTES,0);
@@ -379,19 +429,44 @@ static bool parse_led(const char *s, unsigned *clip, uint32_t *rgb)
     *clip=c; return true;
 }
 
+/* STATUS and TAGS have fixed geometry, up to 448 bytes of payload. */
+static void hex_bytes(Jf2Device *d,const uint8_t *src,size_t count)
+{
+    static const char digits[]="0123456789abcdef";
+    assert(d->tx_len+2*count < sizeof d->tx);
+    char *p=d->tx+d->tx_len;
+    for (size_t i=0;i<count;++i) {
+        *p++=digits[src[i]>>4];
+        *p++=digits[src[i]&15u];
+    }
+    d->tx_len+=2*count;
+    *p=0;
+}
+
 bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
 {
     const char *cmd=jf2_token(r,0), *sub=r->count>1 ? jf2_token(r,1) : "";
+#ifdef JF2_MINI_REVC
+    if (d->hw.request && (!strcmp(cmd,"PWR") || !strcmp(cmd,"MEAS") || !strcmp(cmd,"SCAN") ||
+        !strcmp(cmd,"PAIR") || !strcmp(cmd,"CAP") || !strcmp(cmd,"READ") ||
+        !strcmp(cmd,"MON") || !strcmp(cmd,"SELFTEST") || !strcmp(cmd,"BOOTLED")))
+        return d->hw.request(d->hw.ctx,r->body,r->count);
+#endif
     uint32_t value=0;
     if (!strcmp(cmd,"HELLO")) {
         (void)jf2_uint(d,sub,&value);
         if (value!=2) return jf2_error(d,"UNSUPPORTED","unsupported protocol");
         if (!hex_value(jf2_token(r,2),1,8,&value)) return jf2_error(d,"BAD_ARG","invalid nonce");
+#ifdef JF2_MINI_REVC
+        /* A replacement session must never inherit the previous routing. */
+        if (d->hello && d->mode!=JF2_SAFE) safe(d,0);
+#endif
         abort_open(d); d->hello=true; d->mode=d->faults ? JF2_SAFE : JF2_ARMED;
         jf2_append(d,"JF2 OK HELLO "); info(d); jf2_append(d," nonce=%s",jf2_token(r,2)); return true;
     }
     if (!strcmp(cmd,"INFO")) {
-        jf2_append(d,"JF2 OK INFO "); info(d); jf2_append(d," brightness_cap=64 lease_default_ms=0 max_ops=256");
+        jf2_append(d,"JF2 OK INFO "); info(d);
+        jf2_append(d," brightness_cap=%u lease_default_ms=0 max_ops=256",JF2_BRIGHTNESS_CAP);
 #ifdef JF2_MINI_REVB
         if (d->hw.pair) jf2_append(d," link=revb64");
 #endif
@@ -413,7 +488,7 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
             jf2_append(d,"JF2 OK SW STATUS epoch=%" PRIu64 " crc=%08" PRIx32,d->epoch,jf2_crc32(d->live.bytes,JF2_SHADOW_BYTES,0));
             for (unsigned c=0; c<JF2_CHIPS; ++c) {
                 jf2_append(d," c%u=",c);
-                for (unsigned i=0; i<JF2_MAP_BYTES; ++i) jf2_append(d,"%02x",d->live.bytes[c*JF2_MAP_BYTES+i]);
+                hex_bytes(d,&d->live.bytes[c*JF2_MAP_BYTES],JF2_MAP_BYTES);
             }
             jf2_append(d," state=%s",mode_name(d->mode)); return true;
         }
@@ -424,7 +499,7 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
             jf2_append(d,"JF2 OK SW TAGS");
             for (unsigned c=0; c<JF2_CHIPS; ++c) {
                 jf2_append(d," t%u=",c);
-                for (unsigned i=0; i<tag_out; ++i) jf2_append(d,"%02x",d->live.bytes[JF2_TAG_BASE+c*JF2_TAG_BYTES+i]);
+                hex_bytes(d,&d->live.bytes[JF2_TAG_BASE+c*JF2_TAG_BYTES],tag_out);
             }
             return true;
         }
@@ -440,7 +515,7 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
         if (!strcmp(sub,"SET")) return jf2_error(d,"UNSUPPORTED","no maintenance mode");
         if (!strcmp(sub,"GET")) {
             const char *key=jf2_token(r,2);
-            if (!strcmp(key,"brightness_cap")) value=64;
+            if (!strcmp(key,"brightness_cap")) value=JF2_BRIGHTNESS_CAP;
             else if (!strcmp(key,"lease_default_ms")) value=0;
             else if (!strcmp(key,"max_ops")) value=256;
             else return jf2_error(d,"BAD_ARG","unknown configuration key");
@@ -450,7 +525,12 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
     if (!strcmp(cmd,"LEASE")) {
         if (!require_session(d)) return false;
         (void)jf2_uint(d,sub,&value);
+#ifdef JF2_MINI_REVC
+        if (!value || value>5000) return jf2_error(d,"BAD_ARG","lease requires 1..5000 ms");
+        d->lease_at=d->hw.now_ms(d->hw.ctx);
+#else
         if (value>600000) return jf2_error(d,"BAD_ARG","lease exceeds 600000 ms");
+#endif
         d->lease_ms=value; jf2_append(d,"JF2 OK LEASE %s",sub); return true;
     }
     if (!strcmp(cmd,"LED") && !strcmp(sub,"BATCH")) {
@@ -460,14 +540,17 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
         if (value>JF2_CLIPS || r->count-3!=value) return jf2_error(d,"BAD_ARG","invalid LED count");
         uint64_t mask=0; unsigned clip=0; uint32_t rgb=0;
         bool duplicate=false;
-        for (size_t i=3; i<r->count; ++i) {
-            if (!parse_led(jf2_token(r,i),&clip,&rgb)) return jf2_error(d,"BAD_ARG","invalid LED update");
+        if (!value) { jf2_append(d,"JF2 OK LED BATCH 0"); return true; }
+        const char *first=jf2_token(r,3), *item=first;
+        for (size_t i=3; i<r->count; ++i, item+=strlen(item)+1) {
+            if (!parse_led(item,&clip,&rgb)) return jf2_error(d,"BAD_ARG","invalid LED update");
             if (mask & ((uint64_t)1u << clip)) duplicate=true;
             mask|=(uint64_t)1u << clip;
         }
         if (duplicate) return jf2_error(d,"BAD_ARG","duplicate LED clip");
-        for (size_t i=3; i<r->count; ++i) {
-            (void)parse_led(jf2_token(r,i),&clip,&rgb);
+        item=first;
+        for (size_t i=3; i<r->count; ++i, item+=strlen(item)+1) {
+            (void)parse_led(item,&clip,&rgb);
             d->leds[clip][0]=(uint8_t)(rgb>>16); d->leds[clip][1]=(uint8_t)(rgb>>8); d->leds[clip][2]=(uint8_t)rgb;
             d->hw.set_led(d->hw.ctx,(uint8_t)clip,d->leds[clip][0],d->leds[clip][1],d->leds[clip][2]);
         }
