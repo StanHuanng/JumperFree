@@ -28,7 +28,7 @@
 `SET`，最后关闭连接。board 的 `LedPlanError` 在服务层转换为原有 HostError 格式；事务失败时
 保留主错误，关闭失败嵌入 `details.close_error`。
 
-板级配置随包存放于 `python/src/jumperfree/board/boards/v01/`，默认安装后可加载，也可指定
+板级配置随包存放于 `software/host/src/jumperfree/board/boards/v01/`，默认安装后可加载，也可指定
 外部目录，详见 [板级计划](board.md)。共享影子布局位于 core，host MockDevice 无需导入 board。
 当前没有真实开关下发、硬件保护或电气连接验证能力。
 

@@ -1,5 +1,9 @@
 # JumperFree Host: Agent tools and MCP server
 
+This page covers the standalone Host. The [Studio tools](../../software/studio/README.md)
+add interactive forms, local review and display windows. Use the
+[Studio Agent guide](../../software/studio/SKILL.md) for that server.
+
 JumperFree Host is a local control program for local AI Agents. It is the
 installable Python package `jumperfree`. The Agent client starts one Host
 process at the start of a conversation (`jumperfree-mcp`, stdio MCP). The process
@@ -7,7 +11,7 @@ runs during the conversation and exits when the conversation ends.
 
 The Host is not a web console, not a wiring GUI, not a boot-time service, and it
 holds no language model. Claude Code, Cursor and Codex use the same command; see
-[install.md](install.md). Agent rules: [`SKILL.md`](../../python/src/jumperfree/agent/SKILL.md).
+[install.md](install.md). Agent rules: [`SKILL.md`](../../software/host/src/jumperfree/agent/SKILL.md).
 
 ## Layers
 
@@ -167,7 +171,7 @@ tests and demos without hardware.
 
 ## Hardware check
 
-`python/hil/mini_c3_aht.py` drives the installed `jumperfree-mcp` like an Agent on a
+`software/host/hil/mini_c3_aht.py` drives the installed `jumperfree-mcp` like an Agent on a
 real JumperFree mini with an ESP32-C3 (jf-c3-env firmware) and an AHT20 on the
 board. The C3's I2C scan is independent evidence that the matrix really connects
 the sensor. It covers routing (3V3 and GND as parallel nets with `current_ma`),

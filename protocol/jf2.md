@@ -1,6 +1,6 @@
 # JF2 V0.1 主机与内存设备规范
 
-本规范与 `python/src/jumperfree/host/jf2.py`、`jf2_session.py`、`mock_device.py`、
+本规范与 `software/host/src/jumperfree/host/jf2.py`、`jf2_session.py`、`mock_device.py`、
 [固件 C core](../firmware/) 和固定 [JF2 向量](vectors/) 同步，主机与设备逐字节对齐。
 Python MockDevice 与 C host backend 的开关、故障和 BBM 均为内存模型，**未经硬件验证**。影子不能证明物理通断；
 无 ADC、探针或电流检测，不宣称过流保护。
@@ -53,7 +53,7 @@ C 核心（`firmware/src` + `firmware/include`）在编译期选择一个板级 
 - 冲突规则的含义相同：被多片芯片共用的线跨芯片检查，私有线按芯片检查。mini 中，一个 BUS 上的所有闭合点（含 U307 的 TEST_SRC / SVC_GND）必须同一个 tag；一个 Clip 接到多个 BUS 时也必须同一个 tag。
 - JF1 旧 LED 命令在两种 profile 下都只处理 clip 0..15，JF1 字节保持冻结。
 
-Python 主机按 HELLO 的 `board=` 选 geometry（`python/src/jumperfree/core/geometry.py`：`V01`、`MINI`）。`jf2.py` 的开关 token 解析、`commit_crc`、`core/shadow.py`、`DeviceClient` 的 STATUS/TAGS 解析和 LED BATCH 范围、`MockDevice` 的应答与 SAFETY_SHORT 都按 geometry 工作；mini 应答行最长 1024 字节。共享向量仍只覆盖 v01。mini 空影子 CRC 为 `32c5f669`，与实板 `SW STATUS` 一致（2026-11-28）。
+Python 主机按 HELLO 的 `board=` 选 geometry（`software/host/src/jumperfree/core/geometry.py`：`V01`、`MINI`）。`jf2.py` 的开关 token 解析、`commit_crc`、`core/shadow.py`、`DeviceClient` 的 STATUS/TAGS 解析和 LED BATCH 范围、`MockDevice` 的应答与 SAFETY_SHORT 都按 geometry 工作；mini 应答行最长 1024 字节。共享向量仍只覆盖 v01。mini 空影子 CRC 为 `32c5f669`，与实板 `SW STATUS` 一致（2026-11-28）。
 
 C 核心的 mini 行为由 `firmware/host_test/core_tests_mini.c` 覆盖（`make -C firmware test-mini`）。
 

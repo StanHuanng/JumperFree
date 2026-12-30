@@ -1,0 +1,10 @@
+schema = "jf.pinmap/1"
+mcu = "STM32F103CBT6"
+status = "candidate"
+[uart]
+bridge = "CH342F"
+format = "115200 8N1"
+[ch446q]
+chips = "U301..U306 logical BUS addressing, U307 reserved"
+[led]
+data = "PB9 TIM4_CH4, logical FLIP index"

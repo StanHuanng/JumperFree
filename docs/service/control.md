@@ -1,6 +1,6 @@
 # ControlService v0.1
 
-Run the mock demonstration from `python/`:
+Run the mock demonstration from `software/host/`:
 
 ```sh
 PYTHONPATH=src python3 -m jumperfree host control-demo --mock

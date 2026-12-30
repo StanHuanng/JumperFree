@@ -1,0 +1,91 @@
+/* The title, tabs and window actions share a single row. */
+.framed{--caption:76px;--side:24px;--controls:128px}
+.framed header{min-height:var(--caption);padding:0 var(--side);align-items:center}
+.framed header,.framed .parts-bar,.framed .present-bar,.window-mark{
+ -webkit-app-region:drag;app-region:drag
+}
+.framed nav,.framed #menu,.framed .batch-nav,.framed button,.window-controls{
+ -webkit-app-region:no-drag;app-region:no-drag
+}
+.window-bar{
+ position:fixed;inset:0 0 auto;z-index:8;height:var(--caption);padding:0 var(--side);
+ display:flex;align-items:center;justify-content:space-between;pointer-events:none
+}
+.window-mark{width:30px;height:30px;display:block;pointer-events:auto}
+.window-controls{
+ pointer-events:auto;display:flex;align-items:center;gap:4px;
+ padding:4px;background:#ecebe5;border-radius:15px;box-shadow:inset 0 1px 2px #45443908
+}
+.window-controls button{
+ color:#54564e;width:36px;min-height:32px;padding:0;border-radius:11px;background:#f9f8f4;
+ box-shadow:0 1px 2px #39383012;transition:transform .12s ease-out,background .12s ease-out,color .12s ease-out
+}
+.window-controls button svg{stroke-width:1.7}
+.window-controls button:hover{color:var(--ink);transform:translateY(-1px)}
+.window-controls [data-window=close]:hover{background:#b84f2d;color:#fffaf5}
+.window-controls button:not(:disabled):active{transform:scale(.92)}
+.window-controls button:focus-visible{outline-offset:0}
+.framed #menu{margin-right:calc(var(--controls) + 12px)}
+.framed nav{border-radius:16px;gap:4px;background:#ecebe5}
+.framed nav button{border-radius:12px;min-height:36px;padding:8px 16px}
+.framed nav button[aria-current]{background:var(--panel);box-shadow:0 1px 3px #36352f12}
+.framed nav button[aria-current]:has(.sliding-highlight){background:none;box-shadow:none}
+.framed #menu .icon{border-radius:12px}
+.framed #menu .icon:hover svg{transform:rotate(18deg)}
+.framed #menu .icon svg{transition:transform .16s ease-out}
+.framed dialog[open]{animation:frame-in .16s ease-out}
+@keyframes frame-in{from{opacity:0}to{opacity:1}}
+/* Keep the dialog's own cancel button clickable in a short window. */
+.framed dialog:not(#presentation)>.window-bar::before{
+ content:'';position:absolute;inset:0 auto 0 0;width:calc((100% - 424px)/2);
+ -webkit-app-region:drag;app-region:drag;pointer-events:auto
+}
+/* Agent presentations keep a short drag strip and only expand / close. */
+.framed #presentation{--caption:50px;--side:16px;--controls:76px}
+#presentation .window-mark{width:21px;height:21px}
+#presentation .window-controls{padding:3px;gap:2px;border-radius:13px}
+#presentation .window-controls button{width:32px;min-height:28px;border-radius:10px}
+#presentation [data-window=minimize],.framed #dismissView[hidden],
+.framed #presentation .mini-tag{display:none}
+.framed .parts-bar{
+ height:var(--caption);padding:0;grid-template-columns:var(--controls) minmax(0,auto) var(--controls);
+ justify-content:center
+}
+.framed .parts-bar .batch-nav{grid-column:2;grid-row:1;min-width:0}
+.framed .part-tabs{border-radius:14px;padding:3px}
+.framed .part-tabs button{border-radius:11px;min-height:30px}
+.framed .present-wrap{padding:0 clamp(18px,3vw,48px) clamp(18px,3vw,48px);gap:12px}
+.framed .present-bar{min-height:var(--caption);padding:0 var(--controls) 0 28px;gap:12px}
+.framed .present-bar h1{margin:0;font-size:19px}
+.framed .present-meta{margin:0}
+.framed .present-meta .meta{background:none;padding:0;font-size:12px;gap:5px}
+.framed #presentation:has(.parts-done)>.window-bar{pointer-events:auto;app-region:drag}
+@media(max-width:760px){
+ .framed .present-board:not(.reviewing){grid-template-columns:minmax(0,1fr) 184px;gap:16px}
+ .framed .present-board:not(.reviewing) aside{padding:18px}
+ .framed .present-board.reviewing{grid-template-columns:minmax(0,1fr) 340px;gap:12px}
+ .framed #reviewForm fieldset{padding:14px 14px 6px}
+ .framed .review-pin,.framed .checked-pin{grid-template-columns:44px minmax(0,1fr) minmax(0,1fr)}
+ .framed .part-body{padding-top:4px}
+ .framed .part-head h1,.framed .part-name{font-size:21px}
+ .framed .scope-axis,.framed .scope-key{font-size:12px;gap:10px}
+ .framed .scope-key>div{gap:5px}
+ .framed .scope-key output{font-size:13px}
+}
+@media(max-width:880px){
+ .framed{--side:16px}
+ .framed nav button{padding-inline:12px}
+ .framed #menu{margin-right:calc(var(--controls) + 8px)}
+}
+@media(max-height:710px){
+ .framed{--caption:60px}
+ .framed .window-mark{width:26px;height:26px}
+}
+@media(max-width:690px){
+ .framed nav button{padding-inline:8px}
+ .framed nav{justify-self:center}
+ .framed #menu{margin-right:calc(var(--controls) + 4px)}
+}
+@media(prefers-reduced-motion:reduce){
+ .window-controls button:hover,.framed #menu .icon:hover svg{transform:none}
+}
