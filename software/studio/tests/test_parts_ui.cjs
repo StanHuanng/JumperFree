@@ -21,8 +21,9 @@ const assert=require('assert').strict
  const show=async(data,code='show')=>{
   seq++
   await send('display:'+seq+':'+JSON.stringify({op:'show',owner:'a'.repeat(32),seq,view_id:seq.toString(16).padStart(32,'0'),data}))
-  await p.waitForTimeout(75)
-  assert.ok((await replies()).includes('@display:'+seq+':'+code),JSON.stringify(await replies()))
+  const prefix='@display:'+seq+':'
+  await p.waitForFunction(key=>window.replies.some(line=>line.startsWith(key)),prefix)
+  assert.equal((await replies()).find(line=>line.startsWith(prefix)),prefix+code)
  }
  const model={kind:'oled',rows:1,cols:4},item={item_id:'display',name:'四针显示屏',model,need:['variant','pins']}
  const form={kind:'parts',channel,request_id:'in_'+'b'.repeat(32),items:[item],cards:{},focus:[],ttl:900,occupied:[]}
