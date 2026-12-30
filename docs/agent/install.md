@@ -8,9 +8,9 @@ at the start of a conversation and stops it at the end.
 Python 3.11 or newer.
 
 ```sh
-pip install "git+https://github.com/StanHuanng/JumperFree.git#subdirectory=python"
+pip install "git+https://github.com/StanHuanng/JumperFree.git#subdirectory=software/host"
 # or, from a checkout:
-pip install ./python
+pip install ./software/host
 ```
 
 Check: `jumperfree-mcp --help`. On Windows with the Microsoft Store Python the
@@ -29,7 +29,7 @@ claude mcp add jumperfree -s user -- jumperfree-mcp
 ```
 
 Optional: copy the Skill so Claude follows the workflow in every project:
-`python/src/jumperfree/agent/SKILL.md` → `~/.claude/skills/jumperfree/SKILL.md`.
+`software/host/src/jumperfree/agent/SKILL.md` → `~/.claude/skills/jumperfree/SKILL.md`.
 
 **Cursor** (`~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project)
 

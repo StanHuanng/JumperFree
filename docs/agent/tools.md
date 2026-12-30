@@ -7,7 +7,7 @@ runs during the conversation and exits when the conversation ends.
 
 The Host is not a web console, not a wiring GUI, not a boot-time service, and it
 holds no language model. Claude Code, Cursor and Codex use the same command; see
-[install.md](install.md). Agent rules: [`SKILL.md`](../../python/src/jumperfree/agent/SKILL.md).
+[install.md](install.md). Agent rules: [`SKILL.md`](../../software/host/src/jumperfree/agent/SKILL.md).
 
 ## Layers
 
@@ -167,7 +167,7 @@ tests and demos without hardware.
 
 ## Hardware check
 
-`python/hil/mini_c3_aht.py` drives the installed `jumperfree-mcp` like an Agent on a
+`software/host/hil/mini_c3_aht.py` drives the installed `jumperfree-mcp` like an Agent on a
 real JumperFree mini with an ESP32-C3 (jf-c3-env firmware) and an AHT20 on the
 board. The C3's I2C scan is independent evidence that the matrix really connects
 the sensor. It covers routing (3V3 and GND as parallel nets with `current_ma`),

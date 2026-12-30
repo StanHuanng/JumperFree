@@ -14,7 +14,7 @@ def load_vec(path: Path) -> tuple[VecStep, ...]:
 
 class Jf1VectorTests(unittest.TestCase):
     def test_frozen_vectors_against_one_fresh_mock_per_file(self) -> None:
-        root = Path(__file__).resolve().parents[3]
+        root = Path(__file__).resolve().parents[4]
         path = root / "protocol" / "vectors" / "jf1.vec"
         steps = load_vec(path)
         self.assertEqual(len(steps), 174)  # frozen baseline inventory

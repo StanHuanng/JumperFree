@@ -6,10 +6,10 @@ Host 负责 `Agent → Python Host → USB-UART → 外接 F103 BluePill → Cli
 
 ## 无硬件试用
 
-Python ≥ 3.11，在仓库的 `python/` 目录设置源码路径，无第三方依赖：
+Python ≥ 3.11，在仓库的 `software/host/` 目录设置源码路径，无第三方依赖：
 
 ```bash
-cd python
+cd software/host
 export PYTHONPATH=src
 python -m jumperfree host set --clip 0 --rgb 255,128,0 --mock
 python -m jumperfree host clear --clip 15 --mock
@@ -63,7 +63,7 @@ HOST_JSON {"data":{"plan":[[0,255,0,0],[15,255,0,0]]},"ok":true,"operation":"gui
 
 ## 可选串口
 
-只有使用串口时才需要可选依赖 `pyserial`；它不是项目的硬依赖。在仓库的 `python/` 目录使用 `pip install .[host]` 安装项目及串口依赖：
+从源码运行串口命令需要 `pyserial`。在 `software/host/` 目录运行 `pip install .` 即可一并安装。
 
 ```bash
 python -m pip install '.[host]'
@@ -122,13 +122,13 @@ finally:
 CI 使用 `MockTransport`，测试串口适配器时替换导入的 serial 模块，不需要 pyserial 或真实端口：
 
 ```bash
-cd python
+cd software/host
 PYTHONPATH=src python -m unittest discover -s tests -t . -v
 ```
 
 ## JF2 DeviceClient demo
 
-Run `PYTHONPATH=src python3 -m jumperfree host device-demo --mock` from `python/`
+Run `PYTHONPATH=src python3 -m jumperfree host device-demo --mock` from `software/host/`
 for two compiled switch-plan applications to MockDevice. It prints a human
 summary and `HOST_JSON`, always with hardware `verified=false`.
 See [DeviceClient usage and failure semantics](device-client.md).

@@ -10,7 +10,7 @@ jobs:
         python-version: ["3.11", "3.13"]
     defaults:
       run:
-        working-directory: python
+        working-directory: software/host
     env:
       PYTHONPATH: src
     steps:

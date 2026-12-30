@@ -4,7 +4,7 @@
 
 ## 配置与身份
 
-逻辑目录 `boards/v01/` 随包分发，实际位置为 `python/src/jumperfree/board/boards/v01/`，通过 setuptools package-data 纳入安装包。默认 `BoardProfile.load()` 从模块旁加载，安装后无需仓库工作目录。`BoardProfile.load(path)` 和 CLI `--board-dir DIR` 可加载外部目录，其内必须有以下五个文件：
+逻辑目录 `boards/v01/` 随包分发，实际位置为 `software/host/src/jumperfree/board/boards/v01/`，通过 setuptools package-data 纳入安装包。默认 `BoardProfile.load()` 从模块旁加载，安装后无需仓库工作目录。`BoardProfile.load(path)` 和 CLI `--board-dir DIR` 可加载外部目录，其内必须有以下五个文件：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -44,7 +44,7 @@ BBM 单调性：break 阶段只删除 old 的边；break 结束后保留的边�
 
 board.toml 的 topology、pinmap、limits、calibration 四段均参与 profile，当前全为 `verified=false`，没有证据。非 false 只接受 `"bench"`、`"hil"`，要求 evidence 指向板目录内 `docs/hw/` 下的已有文件；不得逃出目录。工具不得自动翻转 verified。
 
-在仓库的 `python/` 目录设置 `PYTHONPATH=src` 后运行：
+在仓库的 `software/host/` 目录设置 `PYTHONPATH=src` 后运行：
 
 ```sh
 python -m jumperfree route xbar init --topology v01 --state out/new.json

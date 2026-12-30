@@ -1,6 +1,6 @@
 # DeviceClient (JF2, MockDevice only)
 
-From the repository's `python/` directory:
+From the repository's `software/host/` directory:
 
 ```sh
 PYTHONPATH=src python3 -m jumperfree host device-demo --mock

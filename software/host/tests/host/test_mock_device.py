@@ -7,7 +7,7 @@ from jumperfree.core.vectors import VecDirective, match_response, parse_vec
 from jumperfree.host.jf2 import commit_crc, parse_jf2_response
 from jumperfree.host.mock_device import MockDevice
 
-ROOT=Path(__file__).resolve().parents[3]
+ROOT=Path(__file__).resolve().parents[4]
 
 
 class MockDeviceTests(unittest.TestCase):
