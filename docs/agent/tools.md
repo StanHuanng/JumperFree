@@ -1,5 +1,9 @@
 # JumperFree Host: Agent tools and MCP server
 
+This page covers the standalone Host. The [Studio tools](../../software/studio/README.md)
+add interactive forms, local review and display windows. Use the
+[Studio Agent guide](../../software/studio/SKILL.md) for that server.
+
 JumperFree Host is a local control program for local AI Agents. It is the
 installable Python package `jumperfree`. The Agent client starts one Host
 process at the start of a conversation (`jumperfree-mcp`, stdio MCP). The process

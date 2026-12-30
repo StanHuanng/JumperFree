@@ -20,6 +20,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Unit tests
         run: python -m unittest discover -s tests -t . -v
+      - name: Check Host packaging and legacy pip entry
+        run: |
+          python -m pip wheel --no-deps . --wheel-dir "$RUNNER_TEMP/host"
+          python -m pip wheel --no-deps ../../python --wheel-dir "$RUNNER_TEMP/legacy"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          def contents(folder):
+              wheel, = (Path(os.environ["RUNNER_TEMP"]) / folder).glob("*.whl")
+              with ZipFile(wheel) as archive:
+                  return {name: archive.read(name) for name in archive.namelist()}
+
+          current = contents("host")
+          assert "jumperfree/agent/mcp_server.py" in current
+          assert "jumperfree/board/boards/mini-revc/nodes.json" in current
+          assert current == contents("legacy")
+          PY
       - name: Route plan smoke
         run: |
           python -m jumperfree route xbar init --topology v01 --state out/plan-new.json
@@ -48,3 +67,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: JF2 core host tests (board profiles v01 and mini)
         run: make -C firmware test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Host session tests with the local controller
+        working-directory: software/host
+        env:
+          PYTHONPATH: src
+          JF_CONTROLLER: ${{ github.workspace }}/firmware/build/mini_startup_test
+        run: python -m unittest tests.agent.test_mini_safety -v
+  studio:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install pyserial==3.5 "pyinstaller>=6.3,<7"
+      - run: nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 -ExcludeVersion -OutputDirectory build\sdk -NonInteractive -Source https://api.nuget.org/v3/index.json
+      - name: Test and build Studio
+        run: |
+          .\software\studio\build.ps1 -Python (Get-Command python.exe).Source -WebViewSDK .\build\sdk\Microsoft.Web.WebView2 -OutputDir .\dist\studio
+      - run: npm install --no-save --no-package-lock playwright
+      - name: Test the packaged UI in Edge
+        run: node software/studio/tests/test_parts_ui.cjs "dist/studio/JumperFree Studio"

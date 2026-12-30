@@ -1,5 +1,9 @@
 # Install JumperFree Host for a local Agent
 
+For Mini with interactive parts, waveform display or placement review, use the
+[Studio bundle](../../software/studio/README.md). It registers its own MCP
+server. The steps below install the standalone Python Host.
+
 One program serves every MCP client: `jumperfree-mcp` (stdio). The client starts it
 at the start of a conversation and stops it at the end.
 

@@ -7,3 +7,9 @@ qa/
 build/
 dist/
 .qa-tmp/
+.venv/
+node_modules/
+**/JumperFree Studio/
+JumperFree Studio Setup.exe
+JumperFree-Studio-*.zip
+*.spec

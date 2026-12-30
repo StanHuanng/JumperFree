@@ -1,0 +1,118 @@
+[
+  {
+    "name": "AHT 系列温湿度传感器",
+    "kind": "temp",
+    "interface": "I²C",
+    "supply": "3.3 V",
+    "pins": [
+      "GND",
+      "SCL",
+      "SDA",
+      "3V3"
+    ],
+    "notes": "0xAC 0x33 0x00 触发测量，状态位、20 位湿度和 20 位温度结果都有效。多帧 CRC-8 正确时支持 AHT20 类协议，地址和 CRC 本身不能区分使用相同协议的具体芯片。",
+    "address": "0x38"
+  },
+  {
+    "name": "LM393 槽型光电开关",
+    "kind": "gate",
+    "interface": "AO / DO",
+    "supply": "3.3 V",
+    "pins": [
+      "AO",
+      "DO",
+      "GND",
+      "VCC"
+    ],
+    "notes": "遮挡光槽时 DO 进入高电平，抽出后回到低电平。S3 用弱上下拉复核 DO。此样板的 AO 也随遮挡改变。",
+    "address": null
+  },
+  {
+    "name": "Winbond 64 Mbit Flash",
+    "kind": "flash",
+    "interface": "SPI",
+    "supply": "3.3 V",
+    "pins": [
+      "VCC",
+      "CS",
+      "DO",
+      "GND",
+      "CLK",
+      "DI"
+    ],
+    "notes": "用 SPI Mode 0 的 0x9F 重复读取 JEDEC ID，并用 0x5A 读取 SFDP 头和容量字段。EF 40 17 对应 Winbond 兼容的 64 Mbit SPI NOR，具体代际结合顶印。",
+    "address": null
+  },
+  {
+    "name": "BH1750 光照传感器",
+    "kind": "sun",
+    "interface": "I²C",
+    "supply": "3.3 V",
+    "pins": [
+      "VCC",
+      "GND",
+      "SCL",
+      "SDA",
+      "ADDR"
+    ],
+    "notes": "稳定照明下把积分时间寄存器从 69 改为 138，再恢复到 69。正常时原始值约翻倍且恢复，按积分时间校正的照度应接近。",
+    "address": null
+  },
+  {
+    "name": "四针 OLED 显示屏",
+    "kind": "oled",
+    "interface": "I²C",
+    "supply": "",
+    "pins": [
+      "GND",
+      "VCC",
+      "SCL",
+      "SDA"
+    ],
+    "notes": "0x3C/0x3D 应答和图样写入，显示结果需目视核对，地址不能区分 SSD1306 与 SH1106。",
+    "address": null
+  },
+  {
+    "name": "共阴 RGB LED",
+    "kind": "led",
+    "interface": "GPIO",
+    "supply": "",
+    "pins": [
+      "R",
+      "G",
+      "B",
+      "GND"
+    ],
+    "notes": "逐路导通时观测 R/G/B 对应颜色，电气通路也用 Mini 测压复核。",
+    "address": null
+  },
+  {
+    "name": "I²S MEMS 麦克风",
+    "kind": "mic",
+    "interface": "I²S",
+    "supply": "",
+    "pins": [
+      "GND",
+      "VCC",
+      "SD",
+      "LR",
+      "WS",
+      "SCK"
+    ],
+    "notes": "旧版 Mini 演示使用 24 kHz。左右声道选择未经验证，具体芯片待确认。",
+    "address": null
+  },
+  {
+    "name": "HW-508 蜂鸣器",
+    "kind": "sound",
+    "interface": "GPIO",
+    "supply": "",
+    "pins": [
+      "minus",
+      "unused",
+      "S"
+    ],
+    "notes": "先用内部弱上拉测直流负载，再确认限流和驱动方式。",
+    "address": null
+  }
+]
