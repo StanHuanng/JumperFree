@@ -133,6 +133,8 @@ class DeviceClient:
         self._stopped: HostError | None = None
         self._stopped_id: int | None = None
         self._stopped_changed = "no"
+        self.boot: str | None = None
+        self.before_step = None
         self._caps_meas = False
         self._caps_scan = False
         self._caps_snap = False
@@ -167,7 +169,7 @@ class DeviceClient:
             self._caps_meas = "meas" in caps
             self._caps_scan = "scan" in caps
             self._caps_snap = "snap" in caps
-            _hex(hello, "boot", 8)
+            self.boot = _hex(hello, "boot", 8)
             _require_armed(hello)
             config = self._session.request(("CFG", "GET", "max_ops"))
             self._max_ops = min(self._max_ops, _number(config, "value"))
@@ -177,6 +179,49 @@ class DeviceClient:
             self.status = status
             self._initialized = True
             return status
+
+    @property
+    def halted(self) -> bool:
+        return self._stopped is not None
+
+    def _identity(self, epoch: int) -> None:
+        if self._board_id != "mini-revc":
+            return
+        info = self._session.request(("INFO",))
+        _require_armed(info)
+        if info.kv.get("board") != self._board_id or _hex(info, "boot", 8) != self.boot:
+            raise HostError("DEVICE_REBOOTED", "Mini identity changed")
+        if _number(info, "epoch") != epoch:
+            raise HostError("EPOCH_MISMATCH", "unexpected device epoch")
+        faults = self._session.request(("FAULT", "GET"))
+        if faults.kv.get("f") != "0":
+            raise HostError("DEVICE_FAULT", "missing or nonzero fault status")
+
+    def verify_current(self, *, empty: bool = False, allow_run: bool = False) -> None:
+        """No handshake or lease renewal. Keep the last acknowledged shadow as baseline."""
+        with self._lock:
+            self._ready()
+            if self._board_id != "mini-revc":
+                return
+            try:
+                self._identity(self.status.epoch)
+                actual = self._read_status()
+                if actual != self.status or (empty and any(actual.shadow.closed)):
+                    raise HostError("SHADOW_MISMATCH", "device state changed since acknowledgement")
+                monitor = self._session.request(("MON",))
+                _require_no_fault(monitor)
+                # Temporary probes can leave the supervisor running with an empty matrix.
+                connected = any(actual.shadow.closed)
+                required = dict(boot=self.boot, hw="0", active="0", ok="1", pg="0",
+                                open="0" if connected else "1")
+                state = monitor.kv.get("state")
+                good = (state=="IDLE" and not connected and monitor.kv.get("off")=="1"
+                        or state=="RUN" and allow_run and not empty and monitor.kv.get("off")=="0")
+                if not good or any(monitor.kv.get(k) != v for k,v in required.items()):
+                    raise HostError("DEVICE_FAULT", "Mini readiness is not confirmed")
+            except HostError as exc:
+                self._stopped = exc
+                raise
 
     def _read_status(self) -> DeviceStatus:
         if self._caps_snap:
@@ -300,6 +345,10 @@ class DeviceClient:
                     raise HostError("PLAN_TOO_LARGE", "plan exceeds max_ops", max_ops=self._max_ops)
                 crc = commit_crc(tokens, self._geometry)
                 current = self._read_status()
+                if self._board_id == "mini-revc":
+                    self._identity(current.epoch)
+                    if current != self.status:
+                        raise HostError("SHADOW_MISMATCH", "switch state changed before staging")
                 self.status = current
                 if current.epoch != plan.base_epoch:
                     raise HostError("EPOCH_MISMATCH", "plan base_epoch differs from device epoch",
@@ -322,14 +371,32 @@ class DeviceClient:
                 self._next_id += 1
                 id_ = str(transaction_id)
                 frames = self._add_frames(id_, tokens)
+                if self.before_step:
+                    self.before_step()
                 phase = "staging"
                 # Lease expiry or a fault can open all while the transaction is in flight.
                 changed = "unknown"
                 self._session.request(("TXN", "BEGIN", id_, str(plan.base_epoch), str(len(tokens))))
                 for frame in frames:
+                    if self.before_step:
+                        self.before_step()
                     self._session.request(frame)
+                if self.before_step:
+                    self.before_step()
                 phase = "commit"
-                committed = self._session.request(("TXN", "COMMIT", id_, str(len(frames)), f"{crc:08x}"))
+                try:
+                    committed = self._session.request(("TXN", "COMMIT", id_, str(len(frames)), f"{crc:08x}"))
+                except HostError as exc:
+                    # Jf2Session already queried this exact transaction once. An
+                    # abort is conclusive only with the same boot AND old shadow.
+                    if (self._board_id != "mini-revc" or exc.code != "COMMIT_UNRESOLVED"
+                            or exc.details.get("result") != "ABORTED"):
+                        raise
+                    self._identity(current.epoch)
+                    if self._read_status() != current:
+                        raise HostError("STATE_MISMATCH", "abort conflicts with original state")
+                    return self._failure(HostError("COMMIT_ABORTED", "device confirmed the abort"),
+                                         transaction_id, "no")
                 changed = "yes"
                 phase = "confirmation"
                 _require_no_fault(committed)
@@ -338,6 +405,7 @@ class DeviceClient:
                         or int(_hex(committed, "crc", 8), 16) != plan.expect_crc
                         or (opened, closed) != (len(plan.breaks), len(plan.makes))):
                     raise HostError("CONFIRMATION_MISMATCH", "COMMIT result differs from plan")
+                self._identity(current.epoch + 1)
                 status = self._read_status()
                 self.status = status
                 if status.epoch != current.epoch + 1 or status.crc != plan.expect_crc or status.shadow != target:
@@ -435,6 +503,8 @@ class DeviceClient:
             self._ready()
             if type(ms) is not int or not 0 <= ms <= 600000:
                 raise HostError("BAD_ARG", "lease must be 0..600000 ms")
+            if self._board_id == "mini-revc" and not 1 <= ms <= 5000:
+                raise HostError("BAD_ARG", "Rev C lease must be 1..5000 ms")
             _require_no_fault(self._session.request(("LEASE", str(ms))))
 
     def ping(self, seq: int) -> tuple[int, int]:
@@ -446,6 +516,8 @@ class DeviceClient:
         with self._lock:
             if self._closed:
                 raise HostError("SESSION_CLOSED", "client is closed")
+            if self._board_id == "mini-revc":
+                self._ready()
             reply = self._session.request(("PING", str(seq)))
             fault = reply.kv.get("f", "0")
             if not re.fullmatch(r"[0-9a-f]+", fault):

@@ -33,10 +33,13 @@ route in one call. Use target-board readback for functional evidence.
 Whenever asking a user to inspect, plug or move a physical pin, first light that
 clip with guide_pins or guide_leds and report its pin label, clip and color. Use
 guide_pins for standalone placement or identification, even when no net exists.
-SESSION_LOST means the board opened every switch (lease, fault, reset or emergency
-stop): tell the user and stop; the Host must be restarted.
-For a supply or ground net (VCC, 3V3, GND of a module) pass current_ma, the load's
-current; the Host then uses parallel paths. Signal nets need no current_ma.
+SESSION_LOST stops the Host. Report a stop only when stop_confirmed is true.
+Mini wiring requires a local placement review independent of chat. No UI support
+means no permission. Never authorize a request on the user's behalf. Only probe
+reviewed pins in the allowed modes. Mini disables active signal interruption.
+Mini Rev C uses the matrix exclusively for signals. Never route VCC or GND through
+its signal matrix. On legacy boards supporting parallel supply routing, pass
+current_ma for supply and return nets. Signal nets need no current_ma.
 measure_voltage reads the voltage on one clip (it never changes the netlist). Use it
 to check a supply net after execute_plan, e.g. 3V3 reads about 3.3 V.
 verified=false always: a successful execute is the board's report, not a
@@ -45,16 +48,16 @@ measurement of real electrical connection.
 
 TOOL_DESCRIPTIONS = {
     "describe_board": (
-        "Read-only. Connect to the board if needed and return its name, every node name "
+        "List the selected profile, every node name "
         "(clips with row A/B and column, service nodes with their limits), capacity and "
         "electrical limits. Call this first; use only node names it returns."),
     "get_state": (
-        "Read-only, no device I/O. Return the confirmed netlist of this session. After a "
+        "Return cached session intent or unknown without starting a connection. After a "
         "failed change the state is unconfirmed (netlist=null)."),
     "plan_net_change": (
         "Plan create/modify/delete for one net. Returns a plan_id. Set guide=true to light "
-        "the plan now without changing connections. For supply/ground nets pass "
-        "current_ma: the Host routes ceil(current_ma/15) BUS paths in parallel."),
+        "the plan now without changing connections. Rev C accepts signal nets only. "
+        "Legacy boards supporting parallel supply paths accept current_ma."),
     "plan_circuit": (
         "Plan a group of ordinary signal net edits together and get one plan_id for "
         "one guide_leds and one execute_plan. Each edit names a net, its action, and "
@@ -71,7 +74,7 @@ TOOL_DESCRIPTIONS = {
         "previous guide. Use before asking the user to find or move specific pins."),
     "execute_plan": (
         "Apply a plan: only a plan_id from plan_circuit or plan_net_change for the current state that was "
-        "shown by guide=true or guide_leds. Use placement evidence or one user confirmation. "
+        "shown by guide=true or guide_leds. Mini requires the matching local review. "
         "Errors: PLAN_UNKNOWN, PLAN_STALE (state changed, plan again), PLAN_NOT_GUIDED."),
     "exercise_signal_net": (
         "Temporarily open an ordinary signal created by plan_circuit, measure one member "
@@ -79,13 +82,15 @@ TOOL_DESCRIPTIONS = {
         "authorize interrupting the signal. Report the voltage and restoration result."),
     "all_open": (
         "Open every switch on the board and turn the LEDs off (the user's 'disconnect "
-        "everything'). The session continues with an empty netlist."),
+        "everything'). Mini ends the current control session."),
     "measure_voltage": (
         "Read the voltage on one clip (volts; range about -7.4..+5.5 V, input about 1 MOhm). "
         "Uses the clip's own net path, or for a clip in no net a free BUS for the reading only; "
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
     "capture_signals": (
+        "Mini Rev C supports one immediate burst, two analog clips at 64000..320000 Hz "
+        "or three logic clips at 100000..3200000 Hz, one frame. "
         "Mini rev B lab6.2 through lab6.4. Two clips: dual ADC on empty matrix, Hz per channel "
         "25000/50000/100000/125000/128000/500000/680851. Above 128000 frames have gaps "
         "and statistics cover the last frame only. Three distinct clips: logic snapshot "
@@ -103,7 +108,7 @@ def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
             "additionalProperties": False}
 
 
-_PLAN_ID = {"type": "string", "pattern": "^p-[0-9a-f]{10}$",
+_PLAN_ID = {"type": "string", "pattern": "^p-(?:[0-9a-f]{10}|[0-9a-f]{40})$",
             "description": "plan_id returned by plan_circuit or plan_net_change."}
 
 TOOL_SCHEMAS = {

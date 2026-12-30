@@ -69,10 +69,11 @@ class Jf2Session:
                 raise HostError("TRANSPORT_ERROR", str(exc), operation=" ".join(tokens[:2])) from exc
 
     def _exchange(self, tokens: tuple[str, ...], frame: bytes, timeout: float, retries: int) -> Jf2Response:
-        cmd_len = 2 if tokens[0] in {"TXN", "SW", "LED", "FAULT", "CFG"} else 1
+        cmd_len = 2 if tokens[0] in {"TXN", "SW", "LED", "FAULT", "CFG", "PWR"} else 1
         cmd = tokens[:cmd_len]
         echoes = {
             ("PING",): 1, ("LEASE",): 1, ("SELFTEST",): 1,
+            ("READ",): 1,
             ("TXN", "BEGIN"): 1, ("TXN", "ADD"): 2, ("TXN", "COMMIT"): 1,
             ("TXN", "ABORT"): 1, ("TXN", "QUERY"): 1,
             ("CFG", "GET"): 1, ("LED", "BATCH"): 1, ("MEAS",): 1, ("PAIR",): 2, ("SCAN",): 1,

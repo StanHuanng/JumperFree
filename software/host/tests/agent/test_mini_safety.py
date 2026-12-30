@@ -1,0 +1,329 @@
+"""Offline Mini acceptance. JF_CONTROLLER points at the compiled controller test program."""
+import os
+import subprocess
+import threading
+import unittest
+
+from jumperfree.agent.session import AgentSession
+from jumperfree.agent.ports import probe_info
+
+
+class Controller:
+    """The C controller owns the actual state; faults alter only its host-side replies."""
+    def __init__(self):
+        self.proc = subprocess.Popen([os.environ["JF_CONTROLLER"], "serial"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert self.proc.stdout.readline().startswith(b"PASS controller integration")
+        self.frames = []
+        self.drop = set()
+        self.alter = lambda cmd, value: value
+        self.empty = False
+
+    def write(self, frame):
+        self.cmd = frame.decode().strip()[4:]
+        self.frames.append(self.cmd)
+        if self.cmd.startswith("TXN COMMIT") and getattr(self,"abort",False):
+            self.proc.stdin.write(("JF2 TXN ABORT "+self.cmd.split()[2]+"\n").encode())
+        else:
+            self.proc.stdin.write(frame)
+        self.proc.stdin.flush()
+        self.empty = False
+        return len(frame)
+
+    def readline(self):
+        if self.empty:
+            return b""
+        value = self.proc.stdout.readline().replace(b"\r\n", b"\n")
+        assert value, "controller exited"
+        if any(self.cmd.startswith(prefix) for prefix in self.drop):
+            self.empty = True
+            return b""
+        return self.alter(self.cmd, value)
+
+    def close(self):
+        if not self.proc.stdin.closed:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+            self.proc.stdout.close()
+            assert self.proc.returncode == 0
+
+    def count(self, prefix):
+        return sum(cmd.startswith(prefix) for cmd in self.frames)
+
+
+@unittest.skipUnless(os.environ.get("JF_CONTROLLER"), "build the Mini test controller first")
+class Safety(unittest.TestCase):
+    def setUp(self):
+        self.pipe = Controller()
+        self.addCleanup(self.pipe.close)
+        self.s = AgentSession(lambda: (self.pipe,"test",probe_info(self.pipe)),
+                              board="mini-revc", heartbeat_s=None)
+        self.addCleanup(self.s.close)
+
+    def ok(self, r):
+        self.assertTrue(r["ok"],r.get("error"))
+        return r
+
+    def plan(self):
+        pid=self.ok(self.s.plan("create","sda",["A3","B5"],guide=True))["plan_id"]
+        self.ok(self.review())
+        return pid
+
+    def review(self,role=None,minutes=30,modes=None):
+        card=self.s.review_card()
+        answer=dict(conditions=True,minutes=minutes,modes=["analog","logic"] if modes is None else modes,
+                    pins={n:dict(name="pin"+n,role=(role or {}).get(n,"input"),mv=3300,basis="fixed",pullup=False)
+                          for n in card["nodes"] if n not in card["known"]})
+        return self.s.local_review(card["ticket"],answer)
+
+    def test_local_and_rejected_calls(self):
+        self.ok(self.s.describe_board())
+        self.assertFalse(self.ok(self.s.get_state())["state_known"])
+        for r in (self.s.plan("create","gnd",["A3","A4"]),self.s.plan("create","x",["A3","B5"],5),
+                  self.s.guide("p-stale"),self.s.execute("p-stale"),self.s.measure("A0"),
+                  self.s.guide_pins([dict(label="x",node="A32")]),self.s.scan_voltages(),
+                  self.s.capture_signals(["A1","A1"],128000),self.s.capture_signals(["A1","A2"],1),
+                  self.s.exercise_signal_net("sda","A1"),self.s.all_open()):
+            self.assertFalse(r["ok"])
+        self.assertEqual(self.pipe.frames,[])
+
+    def test_once_for_three_then_probe(self):
+        changes=[dict(name="signal"+str(i),nodes=["A"+str(i),"B"+str(i)],action="create") for i in (1,2,3)]
+        pid=self.ok(self.s.plan_circuit(changes,guide=True))["plan_id"]
+        self.assertEqual(self.s.execute(pid)["error"]["code"],"NEEDS_CONFIRMATION")
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+        self.ok(self.review())
+        self.ok(self.s.execute(pid))
+        self.ok(self.s.measure("A1"))
+        self.ok(self.s.scan_voltages(["A2","B2"]))
+        self.ok(self.s.capture_signals(["A1","B2"],128000))
+        self.ok(self.s.capture_signals(["A1","B2","A3"],3200000))
+        self.assertIsNone(self.s.review_card())
+        self.assertTrue(self.ok(self.s.plan_circuit(changes))["satisfied"])
+        self.assertTrue(self.ok(self.s.execute(pid))["historical"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+
+    def test_no_self_authorization(self):
+        from jumperfree.agent.mcp_server import McpServer
+        pid=self.ok(self.s.plan("create","x",["A3","B5"],guide=True))["plan_id"]
+        msg=dict(jsonrpc="2.0",id=42,method="tools/call",params=dict(name="execute_plan",
+                 arguments=dict(plan_id=pid,confirmed=True)))
+        self.assertIn("error",McpServer(self.s).handle(msg))
+        self.assertFalse(self.s.local_review("guessed",dict(conditions=True))["ok"])
+        for role,code in ((dict(A3="ground"),"POWER_FORBIDDEN"),(dict(A3="unknown"),"PIN_UNKNOWN"),
+                          (dict(A3="push_pull",B5="push_pull"),"OUTPUT_CONFLICT"),
+                          (dict(A3="open_drain"),"PULLUP_UNKNOWN")):
+            self.assertEqual(self.review(role)["error"]["code"],code)
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.assertFalse(self.s.exercise_signal_net("x","A3")["ok"])
+        self.assertFalse(self.s._control.create("x",["A3","B5"]).ok)
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_guide_changed_and_cancelled(self):
+        pid=self.plan()
+        self.ok(self.s.guide_pins([dict(label="other",node="B2")]))
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.ok(self.s.guide(pid))
+        card=self.s.review_card()
+        self.ok(self.s.local_review(card["ticket"],None))
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.ok(self.s.guide(pid))
+        self.assertFalse(self.s.local_review(card["ticket"],{})["ok"])
+        self.ok(self.s.layout_changed())
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_execute_race(self):
+        pid=self.plan()
+        results=[]
+        workers=[threading.Thread(target=lambda:results.append(self.s.execute(pid))) for _ in range(4)]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join()
+        self.assertEqual(sum(r.get("historical",False) for r in results),3)
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+
+    def test_unauthorized_probes_never_sent(self):
+        for r in (self.s.measure("A1"),self.s.scan_voltages(["B2"]),
+                  self.s.capture_signals(["A1","B5"],128000)):
+            self.assertEqual(r["error"]["code"],"NEEDS_CONFIRMATION")
+        self.assertFalse(any(c.startswith(("MEAS","SCAN","CAP","PAIR")) for c in self.pipe.frames))
+        self.ok(self.review(modes=["analog"]))
+        self.ok(self.s.capture_signals(["A1","B5"],128000))
+        self.ok(self.s.measure("A1"))
+        self.assertFalse(self.s.capture_signals(["A1","B5","B6"],3200000)["ok"])
+        self.assertEqual(self.pipe.count("CAP"),1)
+
+    def test_probe_lost(self):
+        self.s.measure("A1")
+        self.ok(self.review())
+        self.pipe.drop.add("MEAS")
+        result=self.s.measure("A1")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertEqual(self.pipe.count("MEAS"),1)
+
+    def test_expiry_and_replay(self):
+        now=[0]
+        self.s._guard.clock=lambda:now[0]
+        pid=self.plan()
+        now[0]=301
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+        pid=self.plan()
+        self.ok(self.s.execute(pid))
+        now[0]+=1801
+        self.s.beat()
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertTrue(self.ok(self.s.execute(pid))["historical"])
+        self.assertFalse(self.s.get_state()["ok"])
+
+    def test_stop_while_waiting(self):
+        pid=self.ok(self.s.plan("create","x",["A3","B5"],guide=True))["plan_id"]
+        self.assertTrue(self.ok(self.s.all_open())["stop_confirmed"])
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.assertEqual(self.pipe.count("HELLO"),1)
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_query_definitive_abort(self):
+        pid=self.plan()
+        self.pipe.drop={"TXN COMMIT"}
+        self.pipe.abort=True
+        r=self.s.execute(pid)
+        self.assertEqual(r["error"]["code"],"COMMIT_ABORTED")
+        self.assertEqual(r["apply"]["state_changed"],"no")
+        self.assertEqual(self.ok(self.s.get_state())["netlist"]["nets"],[])
+        self.assertTrue(self.s.execute(pid)["historical"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+        self.assertEqual(self.pipe.count("SW ALLOPEN"),0)
+
+    def test_receipts_evicted_never_reused(self):
+        keys=[]
+        for i in range(33):
+            key=self.ok(self.s.plan("create" if i%2==0 else "delete","wire",
+                                     ["A1","B3"] if i%2==0 else None, guide=True))["plan_id"]
+            keys.append(key)
+            self.ok(self.review())
+            self.ok(self.s.execute(key))
+        self.assertEqual(len(set(keys)),33)
+        self.assertEqual(len(self.s.get_state()["recent_plans"]),32)
+        self.assertFalse(self.s.execute(keys[0])["ok"])
+        self.assertTrue(self.s.execute(keys[1])["historical"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),33)
+
+    def test_abort_before_commit_on_stop(self):
+        pid=self.plan()
+        def cancel(c,v):
+            if c.startswith("TXN ADD"):
+                self.s._stop.set()
+            return v
+        self.pipe.alter=cancel
+        r=self.s.execute(pid)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["stop_confirmed"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),0)
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+
+    def test_movement_invalidates_running_layout(self):
+        pid=self.plan()
+        self.ok(self.s.execute(pid))
+        self.assertFalse(self.s.guide_pins([dict(node="A3",label="move")])["ok"])
+        self.assertTrue(self.ok(self.s.layout_changed())["stop_confirmed"])
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertFalse(self.s.measure("A3")["ok"])
+        self.assertEqual(self.pipe.count("MEAS"),0)
+
+    def test_off_scope_and_known_conflict(self):
+        self.s.scan_voltages(["A1","A2","B1"])
+        self.ok(self.review(dict(A1="push_pull",B1="push_pull"),modes=["analog"]))
+        for call in (lambda:self.s.plan("create","alias",["A1","B1"],guide=True),
+                     lambda:self.s.plan_circuit([dict(name="alias",action="create",nodes=["A1","A2","B1"])],guide=True)):
+            self.assertEqual(call()["error"]["code"],"OUTPUT_CONFLICT")
+        self.assertFalse(self.s.capture_signals(["A1","A2","B1"],128000)["ok"])
+        self.assertEqual(self.pipe.count("CAP"),0)
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_no_authority_on_other_connection(self):
+        key=self.plan()
+        with AgentSession(lambda:self.fail("should never open"),board="mini-revc") as other:
+            self.assertFalse(other.execute(key)["ok"])
+            self.assertFalse(other.guide(key)["ok"])
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_insufficient_resources_and_voltage_rejected(self):
+        from jumperfree.service.safety import check_probe,check_networks,Pin
+        from jumperfree.host import HostError
+        nets={"sig"+str(i):("A"+str(i),"B"+str(i)) for i in range(1,16)}
+        with self.assertRaises(HostError) as err:
+            check_probe(nets,["A1","A16","A17"],"logic",{})
+        self.assertEqual(err.exception.code,"RESOURCE_CONFLICT")
+        check_probe(nets,["A1","A2","A16"],"logic",{})
+        facts=dict(A1=Pin("Tx","push_pull",3300,"fixed",False),B1=Pin("Rx","input",1800,"fixed",False))
+        with self.assertRaises(HostError) as err:
+            check_networks({},nets,facts,complete=False)
+        self.assertEqual(err.exception.code,"VOLTAGE_CONFLICT")
+        with self.assertRaises(HostError) as err:
+            check_probe(nets,["B1"],"logic",facts)
+        self.assertEqual(err.exception.code,"LOGIC_LEVEL")
+        self.assertEqual(self.pipe.frames,[])
+
+    def test_fault_before_heartbeat(self):
+        self.ok(self.s.execute(self.plan()))
+        self.pipe.alter=lambda c,v:v.replace(b"hw=0",b"hw=1") if c=="MON" else v
+        self.s.beat()
+        self.assertEqual(self.pipe.count("PING"),0)
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertEqual(self.pipe.count("HELLO"),1)
+
+    def test_commit_answer_lost(self):
+        pid = self.plan()
+        self.pipe.drop = {"TXN COMMIT"}
+        result = self.ok(self.s.execute(pid))
+        self.assertTrue(result["apply"]["recovered"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"), 1)
+        self.assertEqual(self.pipe.count("TXN QUERY"), 1)
+        self.assertEqual(self.pipe.count("SW ALLOPEN"), 0)
+
+    def uncertain(self, lose_stop):
+        pid = self.plan()
+        self.pipe.drop = {"TXN COMMIT","TXN QUERY"}
+        if lose_stop:
+            self.pipe.drop.add("SW ALLOPEN")
+        result = self.s.execute(pid)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["apply"]["state_changed"], "unknown")
+        self.assertEqual(result["stop_confirmed"], not lose_stop)
+        self.assertEqual(result["state_known"], not lose_stop)
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertTrue(self.pipe.frames[-2].startswith("TXN QUERY"))
+        self.assertEqual(self.pipe.count("TXN COMMIT"), 1)
+        self.assertEqual(self.pipe.count("HELLO"), 1)
+        n = len(self.pipe.frames)
+        self.s.beat()
+        self.assertFalse(self.s.execute(pid)["ok"])
+        self.assertFalse(self.s.guide_pins([dict(node="B5",label="B5")])["ok"])
+        self.s.close()
+        self.assertEqual(len(self.pipe.frames), n)
+
+    def test_unknown_then_open(self):
+        self.uncertain(False)
+
+    def test_unknown_and_stop_answer_lost(self):
+        self.uncertain(True)
+
+    def test_reboot_during_reconciliation(self):
+        pid = self.plan()
+        self.pipe.drop = {"TXN COMMIT"}
+        self.pipe.alter = lambda c,v: v.replace(b"boot=00001234",b"boot=00001235") if (
+            c=="INFO" and self.pipe.count("TXN QUERY")) else v
+        r=self.s.execute(pid)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["stop_confirmed"])
+        self.assertEqual(self.pipe.frames[-1],"SW ALLOPEN")
+        self.assertEqual(self.pipe.count("HELLO"),1)
+
+
+if __name__ == "__main__":
+    unittest.main()

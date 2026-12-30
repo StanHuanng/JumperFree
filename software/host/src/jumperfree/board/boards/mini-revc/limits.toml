@@ -1,0 +1,5 @@
+status = "candidate"
+max_ops = 256
+brightness_cap = 24
+lease_default_ms = 0
+t_gap_ms = 1

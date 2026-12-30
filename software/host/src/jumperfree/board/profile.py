@@ -19,7 +19,7 @@ from .types import PlanError, Xp
 BOARDS_DIR = Path(__file__).parent / "boards"
 DEFAULT_BOARD_DIR = BOARDS_DIR / "v01"
 CHIP_MAP = MappingProxyType({"C1": 0, "C2": 1})  # v01 A4，待实测
-_BOARD_IDS = {"v01": "v01", "mini": "mini"}  # profile id -> firmware board id in HELLO
+_BOARD_IDS = {"v01": "v01", "mini": "mini", "mini-revc": "mini-revc"}
 
 
 @dataclass(frozen=True, slots=True)

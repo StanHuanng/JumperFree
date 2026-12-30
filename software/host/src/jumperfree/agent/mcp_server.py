@@ -69,7 +69,7 @@ class McpServer:
         return _error(msg_id, -32601, f"method not found: {method}")
 
     def _call(self, msg_id: object, params: dict[str, object]) -> dict[str, object]:
-        name, arguments = params.get("name"), params.get("arguments") or {}
+        name, arguments = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in _HANDLERS:
             return _error(msg_id, -32602, f"unknown tool: {name!r}")
         if not isinstance(arguments, dict):
@@ -121,7 +121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     source.add_argument("--port", default="auto",
                         help="serial port such as COM4 or /dev/ttyUSB0; default: search USB (auto)")
     source.add_argument("--mock", action="store_true", help="use an in-memory board, no hardware")
-    parser.add_argument("--board", choices=["mini", "v01"],
+    parser.add_argument("--board", choices=["mini", "mini-revc", "v01"],
                         help="expected board (mock: which board to simulate, default mini)")
     parser.add_argument("--lease-ms", type=int, default=LEASE_MS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)

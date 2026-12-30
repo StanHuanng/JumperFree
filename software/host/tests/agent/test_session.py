@@ -162,8 +162,8 @@ class StartupTests(unittest.TestCase):
             raise HostError("DEVICE_NOT_FOUND", "no board")
         lazy = AgentSession(opener, heartbeat_s=None)
         self.assertEqual(lazy.plan("create", "A", ["A1", "A2"])["error"]["code"], "DEVICE_NOT_FOUND")
-        self.assertEqual(lazy.get_state()["error"]["code"], "DEVICE_NOT_FOUND")
-        self.assertEqual(len(calls), 2)  # not connected yet: every call tries again
+        self.assertFalse(lazy.get_state()["state_known"])
+        self.assertEqual(len(calls), 1)  # cache lookup must not retry a failed connection
         lazy.close()
 
     def test_v01_board_still_works_through_the_same_tools(self):

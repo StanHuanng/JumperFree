@@ -1,12 +1,12 @@
 """One Agent conversation = one Host session over one board.
 
-The session connects lazily on the first tool call, detects the board from JF2
+The session connects lazily on a hardware operation, detects the board from JF2
 INFO, arms it (HELLO), sets a 5 s LEASE and sends PING every second under the
 same lock as tool calls. If the Host dies, the firmware opens every switch when
-the lease expires. A normal close clears the LEDs and sends SW ALLOPEN.
+the lease expires. Mini ends an owned session without automatically arming a new one.
 
 Planning can optionally light the guide. A wiring change needs the current
-plan_id and its visible guide. A signal exercise uses the confirmed route.
+plan_id, its visible guide and, for Mini, an independent local review.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from ..host.transport import Transport, SerialTransport
 from ..host.revb import RevB, RATES
 from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
+from .mini import MiniSafety
+from ..service.safety import clips, ordinary, require
 
 LEASE_MS = 5000
 HEARTBEAT_S = 1.0
@@ -73,8 +75,13 @@ class AgentSession:
         self._expected_board = board
         self._lease_ms = lease_ms
         self._heartbeat_s = heartbeat_s
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._mini = board == "mini-revc"
+        self._auto = False
+        self._stop_receipt: dict[str, Any] | None = None
+        self._probe_active = False
+        self._guard = MiniSafety(self)
         self._thread: threading.Thread | None = None
         self._transport: Transport | None = None
         self._client: DeviceClient | None = None
@@ -88,6 +95,7 @@ class AgentSession:
         self._shown_plan: str | None = None
         self._capture = None
         self._pair = False
+        self._power_status = False
         self._ping_seq = 0
         self._last_up: int | None = None
         self.startup_notes: list[str] = []
@@ -99,12 +107,16 @@ class AgentSession:
         if self._lost is not None:
             raise HostError("SESSION_LOST", "the device session ended; restart the Host to continue",
                             cause=self._lost.as_dict())
+        if self._mini and self._stop.is_set():
+            raise HostError("SESSION_STOPPED", "session has ended")
         if self._control is not None:
             return
         transport, label, info = self._opener()
         try:
             self._connect(transport, label, info)
         except BaseException:
+            if self._mini and self._client and self._client.boot and not self._lost:
+                self._mark_lost(HostError("SESSION_LOST","Could not complete startup checks."))
             self._client = self._control = self._transport = None
             try:
                 transport.close()
@@ -118,8 +130,24 @@ class AgentSession:
         if self._expected_board and self._expected_board not in (profile.board_id, profile.wire_board):
             raise HostError("BOARD_MISMATCH", "connected board differs from --board",
                             expected=self._expected_board, reported=board)
+        self._mini = profile.wire_board == "mini-revc"
+        if self._mini and info.get("state") != "SAFE":
+            raise HostError("DEVICE_BUSY", "Mini is not idle")
         notes = []
         fault = int(info.get("f", "0"), 16)
+        if self._mini and not fault:
+            from ..host.revc import observe
+            link=Jf2Session(transport,retries=0,max_reply=1024)
+            mon=observe(link, info)
+            required=dict(boot=info.get("boot"),state="IDLE",hw="0",active="0",ok="1",pg="0",off="1",open="1")
+            if (not info.get("boot") or any(mon.get(k)!=v for k,v in required.items())
+                    or link.request(("FAULT","GET")).kv.get("f")!="0"):
+                raise HostError("DEVICE_FAULT","Cannot establish idle, fault-free Mini status.")
+        if fault and board == "mini-revc":
+            from ..host.revc import observe
+            status = observe(Jf2Session(transport, retries=0, max_reply=1024), info)
+            raise HostError("DEVICE_FAULT", "Inspect Mini before use.",
+                            faults=f"{fault:x}", reset=info.get("reset"), telemetry=status)
         if fault:
             # A previous Host that died leaves LEASE_EXPIRED latched. Clearing a latch
             # never closes a switch; an active hardware fault stays and is reported.
@@ -133,10 +161,18 @@ class AgentSession:
             transport.negotiate()
             notes.append("4 Mbps CRC link")
         geometry = geometry_for(profile.wire_board)
+        if board == "mini-revc":
+            self._pair = "pair" in info.get("ext", "").split(",")
+            self._power_status = "power" in info.get("ext", "").split(",")
         client = DeviceClient(transport, topology_id=profile.topology_id, board_id=profile.wire_board,
                               max_ops=profile.limits.max_ops, retries=0, geometry=geometry)
         self._transport, self._client = transport, client
         status = client.connect()
+        if self._mini:
+            client.before_step = self._boundary
+            if client.boot != info.get("boot") or any(status.shadow.closed):
+                self._mark_lost(HostError("STATE_MISMATCH", "unexpected startup state"))
+                raise self._lost
         if any(status.shadow.closed):
             # Connections from an earlier program: this Host has no intent for them.
             client.all_open()
@@ -146,9 +182,13 @@ class AgentSession:
         client.led_batch({led: (0, 0, 0) for led in range(geometry.leds)})
         self._control = ControlService(client, profile, label)
         self._profile, self._label = profile, label
+        if self._mini:
+            self._control.authorize_batch = self._guard.authorize_batch
+            self._guard.features = set((info.get("caps","")+","+info.get("ext","")).split(","))
         self._last_up = None
         self.startup_notes = notes
-        _log(f"connected {profile.name} on {label}; lease {self._lease_ms} ms" +
+        display_name = "JumperFree Mini" if profile.wire_board == "mini-revc" else profile.name
+        _log(f"connected {display_name} on {label}; lease {self._lease_ms} ms" +
              (f"; {', '.join(notes)}" if notes else ""))
         if self._heartbeat_s and self._thread is None:
             self._thread = threading.Thread(target=self._heartbeat, name="jf-heartbeat", daemon=True)
@@ -164,6 +204,21 @@ class AgentSession:
 
     def beat(self) -> None:
         """One PING (caller holds the lock). Detects lease expiry, faults and reboots."""
+        if self._mini:
+            if self._lost or self._stop.is_set() or not self._client:
+                return
+            try:
+                self._guard.expire()
+                if self._lost:
+                    return
+                self._boundary()
+                if self._guard.supervisor_started:
+                    self._guard.verify()
+                if self._client.halted or self._control.blocked:
+                    raise HostError("STATE_UNCONFIRMED", "control blocked")
+            except HostError as exc:
+                self._mark_lost(exc)
+                return
         self._ping_seq += 1
         try:
             up, fault = self._client.ping(self._ping_seq)
@@ -171,18 +226,60 @@ class AgentSession:
             self._mark_lost(HostError("DEVICE_UNREACHABLE", "heartbeat failed", cause=exc.as_dict()))
             return
         if fault:
-            self._mark_lost(HostError("DEVICE_FAULT", "device reported a fault; all switches are open",
+            self._mark_lost(HostError("DEVICE_FAULT", "device reported a fault",
                                       faults=f"{fault:x}", lease_expired=bool(fault & 1)))
         elif self._last_up is not None and up < self._last_up:
-            self._mark_lost(HostError("DEVICE_REBOOTED", "device restarted (reset or emergency stop); "
-                                      "all switches are open"))
+            self._mark_lost(HostError("DEVICE_REBOOTED", "device restarted"))
         self._last_up = up
 
+    def _boundary(self) -> None:
+        if self._stop.is_set():
+            raise HostError("STOP_REQUESTED", "stop requested")
+        if self._mini:
+            self._guard.boundary()
+
+    def _release(self, *, emergency: bool) -> dict[str, Any]:
+        """Caller owns the session lock. Never connect or re-arm from this path."""
+        if self._stop_receipt and self._stop_receipt["stop_confirmed"]:
+            return self._stop_receipt
+        self._stop.set()
+        self._guard.invalidate()
+        self._invalidate_plans()
+        receipt = dict(stop_confirmed=False, state_known=False)
+        self._stop_receipt = receipt
+        if not self._client or self._closed:
+            return receipt
+        try:
+            if not emergency and self._power_status:
+                try:
+                    self._rev_c().request(("PWR", "END"))
+                except (JfError, OSError):
+                    self._client.all_open()
+            else:
+                self._client.all_open()
+        except (JfError, OSError) as exc:
+            receipt["stop_error"] = getattr(exc, "code", "TRANSPORT_ERROR")
+        else:
+            receipt.update(stop_confirmed=True, state_known=True)
+            # A clean release must relinquish the OS handle too. Failed stops keep
+            # the existing transport solely for an explicit stop retry.
+            try:
+                self._client.close()
+            except (JfError, OSError):
+                receipt["release_error"]="TRANSPORT_ERROR"
+        return receipt
+
     def _mark_lost(self, error: HostError) -> None:
+        if self._lost is not None:
+            return
         self._lost = error
+        if self._mini:
+            self._stop.set()
         self._invalidate_plans()
         if self._control is not None:
             self._control.mark_lost(error)
+        if self._mini:
+            self._release(emergency=True)
         _log(f"session lost: {error.code} {error.message}")
 
     # -------------------------------------------------------------------- tools
@@ -190,9 +287,36 @@ class AgentSession:
         with self._lock:
             try:
                 self._ensure()
-                return fn()
+                if self._mini:
+                    self._guard.expire()
+                    self._ensure()
+                    self._boundary()
+                result = fn()
+                if self._mini and not self._lost and (self._client.halted or self._control.blocked
+                        or self._probe_active):
+                    self._mark_lost(HostError("STATE_UNCONFIRMED", "could not confirm the device state"))
+                if self._mini and not self._lost and not self._stop_receipt:
+                    try:
+                        self._boundary()
+                    except HostError as exc:
+                        self._mark_lost(exc)
+                if self._mini and self._lost:
+                    result["stop_reason"]=self._lost.code
+                    result.update(self._stop_receipt or {})
+                if self._mini and operation=="execute_plan" and result.get("apply"):
+                    self._guard.remember(result["plan_id"],result)
+                return result
             except JfError as exc:
-                return self._error(operation, exc)
+                if self._mini and self._client and not self._lost and not self._stop_receipt and (
+                        self._probe_active or self._client.halted or self._control.blocked or
+                        exc.code in {"DEVICE_FAULT","DEVICE_REBOOTED","TIMEOUT","SHORT_WRITE",
+                                     "TRANSPORT_ERROR","STOP_REQUESTED","STATE_MISMATCH","RUN_EXPIRED"}):
+                    self._mark_lost(exc)
+                return self._error(operation, exc, **(self._stop_receipt or {}))
+            except BaseException:
+                if self._mini and self._client and not self._stop_receipt:
+                    self._mark_lost(HostError("INTERRUPTED", "operation interrupted"))
+                raise
 
     def _error(self, operation: str, error: JfError, **extra: Any) -> dict[str, Any]:
         result = ControlResult(False, operation, error=error, device=self._label).as_dict()
@@ -200,10 +324,13 @@ class AgentSession:
         return result
 
     def describe_board(self) -> dict[str, Any]:
+        if self._mini or (self._auto and not self._client):
+            with self._lock:
+                return self._describe()
         return self._locked("describe_board", self._describe)
 
     def _describe(self) -> dict[str, Any]:
-        profile = self._profile
+        profile = self._profile or BoardProfile.for_board("mini-revc")
         mini = profile.wire_board != "v01"
         clips: list[Any] = []
         for name, node in profile.nodes.items():
@@ -213,7 +340,7 @@ class AgentSession:
             clips.sort(key=lambda clip: (clip["row"], clip["col"]))
         services = [{"node": name, "note": node.get("note", "")}
                     for name, node in profile.nodes.items() if node["kind"] == "service"]
-        return {
+        result = {
             "ok": True, "operation": "describe_board", "device": self._label, "verified": False,
             "board": {"name": profile.name, "profile": profile.board_id, "firmware_board": profile.wire_board},
             "clips": clips,
@@ -230,20 +357,86 @@ class AgentSession:
                            "parallel (about 100 / n Ohm). Signals must stay within -7 V..+5 V. Power the "
                            "board first, then the user circuit; power down in reverse order."),
             "measure": ({"tool": "measure_voltage", "range_v": [-7.4, 5.5], "input": "about 1 MOhm",
-                           "open_clip_reads_v": 2.5, "quick_scan": self._client.supports_survey}
+                           "open_clip_reads_v": 2.5, "quick_scan": bool(self._client and self._client.supports_survey)}
                           if profile.geometry.measure else None),
             "lease_ms": self._lease_ms, "startup_notes": list(self.startup_notes),
             "workflow": ["plan_circuit(guide=true) for signals or plan_net_change(guide=true) for one net",
                          "tell the user each pin's lit clip and color",
                          "wait once if the user must place or verify parts", "execute_plan(plan_id)"],
         }
+        if profile.wire_board == "mini-revc":
+            result["capacity"]["note"] = "One BUS per signal. All U307 paths are reserved."
+            result["electrical"] = "Signal routing only. No supply or return nets through the matrix."
+            result["power"] = None
+            result["source"] = "local"
+            result["workflow"] = ["plan_circuit(guide=true)", "Verify pins and signals in Studio once",
+                                  "execute_plan(plan_id) after approval"]
+        return result
+
+    def _rev_c(self) -> Jf2Session:
+        return Jf2Session(self._transport, retries=0, max_reply=1024)
 
     def get_state(self) -> dict[str, Any]:
+        if self._mini or (not self._client and self._expected_board is None):
+            with self._lock:
+                try:
+                    return self._guard.status()
+                except HostError as exc:
+                    return self._error("query",exc)
         return self._locked("query", lambda: self._control.query().as_dict())
+
+    def review_card(self):
+        with self._lock:
+            return self._guard.card()
+
+    def local_review(self, ticket, answer):
+        # Called only by the local view channel, never from the tool dispatcher.
+        with self._lock:
+            try:
+                self._guard.user(ticket,answer)
+                return dict(ok=True)
+            except HostError as exc:
+                return self._error("review",exc)
+
+    def stop_review(self,ticket):
+        # Do not queue the stop flag behind a multi-segment operation.
+        pending=self._guard.pending
+        inflight=self._guard.inflight
+        if not (pending and ticket==pending["ticket"] or self._guard.active_ticket==ticket
+                or inflight and ticket==inflight[2]):
+            return dict(ok=False,stop_confirmed=False)
+        return self.all_open()
+
+    def layout_changed(self):
+        with self._lock:
+            if not self._mini:
+                return self._error("layout_changed",HostError("UNSUPPORTED","Mini only"))
+            if self._control and self._control.signal_networks():
+                self._mark_lost(HostError("LAYOUT_CHANGED","Placement or electrical conditions changed."))
+                return dict(ok=bool(self._stop_receipt["stop_confirmed"]),**self._stop_receipt)
+            self._guard.invalidate()
+            self._invalidate_plans()
+            return dict(ok=True,operation="layout_changed")
+
+    def _preflight(self,operation,check):
+        try:
+            check()
+        except JfError as exc:
+            return self._error(operation,exc)
+        return None
 
     def plan(self, action: str, name: str, nodes: list[str] | None = None,
              current_ma: int | None = None, guide: bool = False) -> dict[str, Any]:
+        changes=[dict(action=action,name=name,**({"nodes":nodes} if nodes is not None else {}))]
+        def check():
+            require(current_ma is None,"POWER_FORBIDDEN","Signals only.")
+            _validate_signals(changes,guide)
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight("plan",check)):
+            return failure
         def run() -> dict[str, Any]:
+            if self._mini:
+                check()
+                return self._guard.plan(changes,json.dumps(changes,sort_keys=True),"plan",guide)
             if type(guide) is not bool:
                 raise HostError("BAD_ARG", "guide must be a boolean")
             failure = _shape_error(self._label, "plan", action, name, nodes, current_ma)
@@ -258,8 +451,13 @@ class AgentSession:
 
     def plan_circuit(self, signal_changes: list[dict[str, Any]], guide: bool = False) -> dict[str, Any]:
         operation = "plan_circuit"
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight(operation,lambda:_validate_signals(signal_changes,guide))):
+            return failure
 
         def run() -> dict[str, Any]:
+            if self._mini:
+                _validate_signals(signal_changes,guide)
+                return self._guard.plan(signal_changes,json.dumps(signal_changes,sort_keys=True),operation,guide)
             if type(guide) is not bool:
                 raise HostError("BAD_ARG", "guide must be a boolean")
             if not isinstance(signal_changes, list) or not 1 <= len(signal_changes) <= MAX_SIGNAL_EDITS:
@@ -308,7 +506,9 @@ class AgentSession:
         return result
 
     def guide(self, plan_id: str | None = None) -> dict[str, Any]:
-        return self._locked("guide_leds", lambda: self._show_plan(plan_id))
+        if (self._mini or self._expected_board is None and not self._client) and plan_id is not None and (not isinstance(plan_id,str) or plan_id not in self._guard.plans):
+            return self._error("guide_leds",HostError("PLAN_STALE","Plan again."))
+        return self._locked("guide_leds", lambda: self._guard.guide(plan_id) if self._mini else self._show_plan(plan_id))
 
     def _show_plan(self, plan_id: str | None) -> dict[str, Any]:
         if plan_id is None:
@@ -335,7 +535,16 @@ class AgentSession:
         return result
 
     def guide_pins(self, pins: list[dict[str, str]]) -> dict[str, Any]:
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight("guide_pins",lambda:_validate_pins(pins))):
+            return failure
         def run() -> dict[str, Any]:
+            if self._mini:
+                _validate_pins(pins)
+                self._guard.verify()
+                connected=self._clip_nets()
+                require(not any(p["node"] in connected for p in pins),"IN_USE",
+                        "Release affected connections before placement or a move.")
+                self._guard.cancel()
             if not isinstance(pins, list) or not 1 <= len(pins) <= MAX_GUIDE_PINS:
                 raise HostError("BAD_ARG", f"pins must contain 1..{MAX_GUIDE_PINS} labelled clips")
             for pin in pins:
@@ -347,13 +556,27 @@ class AgentSession:
             # Placement guidance replaces any plan the user could previously see.
             self._shown_plan = None
             result = self._control.guide_pins(pins).as_dict()
+            if self._mini:
+                self._guard.guiding = result["ok"]
             result["next"] = "Report each pin label, its lit Clip and LED color before asking the user to act."
             return result
 
         return self._locked("guide_pins", run)
 
     def execute(self, plan_id: str) -> dict[str, Any]:
+        if self._mini or not self._client and self._expected_board is None:
+            with self._lock:
+                saved = self._guard.replay(plan_id)
+                if saved:
+                    return saved
+                if self._lost:
+                    return self._error("execute_plan",HostError("SESSION_LOST","Session ended."),**(self._stop_receipt or {}))
+                if not isinstance(plan_id,str) or plan_id not in self._guard.plans:
+                    return self._error("execute_plan",HostError("PLAN_STALE","Plan again."))
+                return self._locked("execute_plan",lambda:self._guard.execute(plan_id))
         def run() -> dict[str, Any]:
+            if self._mini:
+                return self._guard.execute(plan_id)
             record = self._lookup(plan_id, "execute_plan")
             if isinstance(record, dict):
                 return record
@@ -385,23 +608,36 @@ class AgentSession:
 
     def measure(self, node: str, window_ms: int = 0) -> dict[str, Any]:
         """Voltage on one clip (JF2 MEAS). Intent and the confirmed netlist do not change."""
+        def check():
+            clips([node])
+            require(type(window_ms) is int and 0<=window_ms<=1000,"BAD_ARG","Window must be 0–1000 ms.")
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight("measure_voltage",check)):
+            return failure
         def run() -> dict[str, Any]:
             operation = "measure_voltage"
+            if self._mini:
+                check()
+                self._guard.probe([node],"voltage")
             clip = self._clip_data(node, self._profile.nodes)
             if type(window_ms) is not int or not 0 <= window_ms <= 1000:
                 return self._error(operation, HostError("BAD_ARG", "window_ms must be 0..1000"))
             if not self._client.geometry.measure:
                 return self._error(operation, HostError(
                     "UNSUPPORTED", "this board has no measurement front end"))
-            return {
+            result = {
                 "ok": True, "operation": operation, "device": self._label, "verified": False,
                 **self._measure_clip(node, clip["flip"], window_ms, self._clip_nets()), "note": _VOLTAGE_NOTE,
             }
+            if self._mini:
+                self._guard.probe_done()
+            return result
         return self._locked("measure_voltage", run)
 
     def exercise_signal_net(self, name: str, node: str) -> dict[str, Any]:
         """Sample a confirmed signal before and during a brief open, then restore it."""
         operation = "exercise_signal_net"
+        if self._mini or (not self._client and self._expected_board is None):
+            return self._error(operation,HostError("UNSUPPORTED","Active interruption is disabled on Mini."))
 
         def run() -> dict[str, Any]:
             if not isinstance(name, str) or not name.strip():
@@ -409,6 +645,8 @@ class AgentSession:
             if not self._client.geometry.measure:
                 raise HostError("UNSUPPORTED", "this board has no measurement front end")
             clip = self._clip_data(node, self._profile.nodes)["flip"]
+            if self._mini:
+                raise HostError("UNSUPPORTED","Active interruption is disabled.")
             removed, restore = self._control.prepare_signal_exercise(name, node)
             connected = self._measure_clip(node, clip, 0, {node: name})
             self._invalidate_plans()
@@ -442,12 +680,24 @@ class AgentSession:
     def capture_signals(self, nodes: list[str], rate: int, frames: int = 1,
                         raw: bool = False) -> dict[str, Any]:
         """Two simultaneous analog inputs or a three-line rising-edge snapshot."""
+        def check():
+            _check_capture(nodes,rate,frames,raw)
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight("capture_signals",check)):
+            return failure
         def run():
             if (not isinstance(nodes, list) or len(nodes) not in (2, 3)
                     or type(raw) is not bool or type(rate) is not int or type(frames) is not int):
                 raise HostError("BAD_ARG", "expected two or three clips, integer rate and frames")
             clips = [self._clip_data(n, self._profile.nodes) for n in nodes]
             analog = len(nodes) == 2
+            if self._profile.wire_board == "mini-revc":
+                from ..host.revc import capture
+                check()
+                self._guard.probe(nodes,"analog" if analog else "logic")
+                data = capture(self._rev_c(), [clip["flip"] for clip in clips], rate, raw,
+                               boundary=self._boundary)
+                self._guard.probe_done()
+                return dict(ok=True, operation="capture_signals", nodes=nodes, **data)
             if analog:
                 if rate not in RATES or not 1 <= frames <= 32:
                     raise HostError("BAD_ARG", f"ADC rates {RATES}, 1..32 frames")
@@ -485,8 +735,15 @@ class AgentSession:
     def scan_voltages(self, nodes: list[str] | None = None, quick: bool = False) -> dict[str, Any]:
         """One MCP call for settled samples or an explicitly requested coarse survey."""
         operation = "scan_voltages"
+        def check():
+            _check_scan(nodes,quick)
+        if (self._mini or self._auto and not self._client) and (failure:=self._preflight(operation,check)):
+            return failure
 
         def run() -> dict[str, Any]:
+            if self._mini:
+                check()
+                self._guard.probe(nodes,"voltage")
             if not self._client.geometry.measure:
                 raise HostError("UNSUPPORTED", "this board has no measurement front end")
             if type(quick) is not bool:
@@ -515,6 +772,7 @@ class AgentSession:
                 stop = len(clips) - len(clips) % 2 if paired else 0
                 for i in range(0, stop, 2):
                     try:
+                        self._boundary()
                         pair = self._client.settled_pair(*clips[i:i+2])
                     except JfError as exc:
                         return self._error(operation, exc, measurements=samples, failed_node=selected[i])
@@ -522,9 +780,12 @@ class AgentSession:
                                    for node, reading in zip(selected[i:i+2], pair))
                 for node, clip in zip(selected[stop:], clips[stop:]):
                     try:
+                        self._boundary()
                         samples.append(self._measure_clip(node, clip, 0, nets))
                     except JfError as exc:
                         return self._error(operation, exc, measurements=samples, failed_node=node)
+            if self._mini:
+                self._guard.probe_done()
             note = ("Short settling can shift readings. Use measure_voltage for polarity and acceptance checks."
                     if coarse else _VOLTAGE_NOTE)
             return {"ok": True, "operation": operation, "device": self._label, "verified": False,
@@ -549,6 +810,19 @@ class AgentSession:
         return _voltage_reading(node, window_ms, nets, reading)
 
     def all_open(self) -> dict[str, Any]:
+        if self._mini or self._client is None:
+            if self._mini and self._client is not None:
+                self._stop.set()
+            with self._lock:
+                if not self._client:
+                    return self._error("all_open", HostError("NO_SESSION", "no owned device"),
+                                       **(self._stop_receipt or {"state_known": False, "stop_confirmed": False}))
+                if self._mini:
+                    receipt = self._release(emergency=bool(self._lost or self._control.blocked))
+                    if not receipt["stop_confirmed"]:
+                        return self._error("all_open", HostError("STOP_UNKNOWN", "stop not acknowledged"),
+                                           **receipt)
+                    return dict(ok=True, operation="all_open", verified=False, **receipt)
         def run() -> dict[str, Any]:
             self._invalidate_plans()
             client = self._client
@@ -603,18 +877,24 @@ class AgentSession:
         with self._lock:
             if self._closed:
                 return
+            if self._mini and self._client and not self._stop_receipt:
+                self._release(emergency=bool(self._lost or self._control.blocked))
             self._closed = True
             client = self._client
             if client is None:
                 return
-            if self._lost is None:
+            if self._lost is None and not self._mini:
                 try:
                     client.led_batch({led: (0, 0, 0) for led in range(client.geometry.leds)})
                 except HostError as exc:
                     _log(f"exit: LED clear failed: {exc.code}")
                 try:
-                    client.all_open()
-                    _log("exit: all switches open (SW ALLOPEN)")
+                    if self._power_status:
+                        self._rev_c().request(("PWR", "END"))
+                        _log("exit: all switches open (PWR END)")
+                    else:
+                        client.all_open()
+                        _log("exit: all switches open (SW ALLOPEN)")
                 except HostError as exc:
                     _log(f"exit: SW ALLOPEN failed: {exc.code}; the {self._lease_ms} ms lease will open them")
             try:
@@ -652,6 +932,43 @@ def _voltage_reading(node: str, window_ms: int, nets: dict[str, str],
     if 2.35 <= volts <= 2.65:
         result["hint"] = _FLOATING_HINT
     return result
+
+
+def _check_capture(nodes,rate,frames,raw):
+    clips(nodes,2)
+    require(type(raw) is bool and type(frames) is int and frames==1 and type(rate) is int and
+            (len(nodes)==2 and 64000<=rate<=320000 or len(nodes)==3 and 100000<=rate<=3200000),
+            "BAD_ARG","Choose a single supported two- or three-channel capture.")
+
+
+def _check_scan(nodes,quick):
+    require(nodes is not None and type(quick) is bool,"BAD_ARG","Name the exact Clips to scan.")
+    clips(nodes)
+
+
+def _validate_signals(changes,guide):
+    require(type(guide) is bool and isinstance(changes,list) and 1<=len(changes)<=MAX_SIGNAL_EDITS,
+            "BAD_ARG","Choose a valid batch of signal edits.")
+    seen=set()
+    for c in changes:
+        require(isinstance(c,dict) and c.get("action") in ("create","modify","delete")
+                and set(c)==({"action","name"} if c["action"]=="delete" else {"action","name","nodes"}),
+                "BAD_ARG","Check signal edit fields.")
+        name=c["name"]
+        require(isinstance(name,str) and name.strip() and len(name)<=48 and name.isprintable() and name not in seen,
+                "BAD_ARG","Use unique, short signal names.")
+        seen.add(name)
+        ordinary(name)
+        if "nodes" in c:
+            clips(c["nodes"],2)
+
+
+def _validate_pins(pins):
+    require(isinstance(pins,list) and 1<=len(pins)<=MAX_GUIDE_PINS and all(
+            isinstance(p,dict) and set(p)=={"node","label"} and isinstance(p["label"],str)
+            and p["label"].strip() and len(p["label"])<=48 and p["label"].isprintable() for p in pins),
+            "BAD_ARG","Use labelled Mini Clips.")
+    clips([p["node"] for p in pins])
 
 
 def _shape_error(label: str, operation: str, action: object, name: object,
@@ -693,6 +1010,7 @@ def open_session(mode: str = "auto", port: str | None = None, *, board: str | No
             transport, name, info = open_board(port, **kwargs)
             return transport, f"serial:{name}", info
         session = AgentSession(opener, board=board, lease_ms=lease_ms, heartbeat_s=heartbeat_s)
+        session._auto = board is None
         session._allow_fast = bool(fast and heartbeat_s and heartbeat_s <= 2 and serial_factory is None)
         return session
     raise HostError("BAD_ARG", "mode must be mock, serial or auto")

@@ -38,7 +38,9 @@ V01 = Geometry("v01", chips=2, x_lines=8, leds=16, tags_x=8, max_reply=512)
 MINI = Geometry("mini", chips=7, x_lines=16, leds=48, tags_x=16, max_reply=1024,
                restricted=MappingProxyType({6: frozenset({6, 7})}), measure=True)
 
-GEOMETRIES: Mapping[str, Geometry] = MappingProxyType({g.board: g for g in (V01, MINI)})
+MINI_REVC = Geometry("mini-revc", chips=7, x_lines=16, leds=48, tags_x=16, max_reply=1024,
+                     restricted=MappingProxyType({6: frozenset()}), measure=True)
+GEOMETRIES: Mapping[str, Geometry] = MappingProxyType({g.board: g for g in (V01, MINI, MINI_REVC)})
 
 
 def geometry_for(board: str) -> Geometry:

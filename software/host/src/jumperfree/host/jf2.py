@@ -12,7 +12,7 @@ from ..core.geometry import V01, Geometry
 from .errors import HostError
 
 UINT = r"(?:0|[1-9][0-9]*)"
-_MULTI = {"TXN", "SW", "LED", "FAULT", "CFG"}
+_MULTI = {"TXN", "SW", "LED", "FAULT", "CFG", "PWR"}
 
 
 def frame_tokens(line: bytes, max_len: int = 512) -> tuple[str, ...]:

@@ -1,0 +1,14 @@
+schema = "jf.board/1"
+board_id = "mini-revc"
+wire_board = "mini-revc"
+name = "JumperFree Mini Rev C"
+rev = "C"
+
+[sections.topology]
+verified = false
+[sections.pinmap]
+verified = false
+[sections.limits]
+verified = false
+[sections.calibration]
+verified = false

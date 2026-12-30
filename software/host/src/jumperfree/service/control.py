@@ -92,6 +92,7 @@ class ControlService:
         self._confirmed = crossbar_init_state(board_profile.topology)
         self._signal_nets: frozenset[str] = frozenset()
         self._epoch = initial.epoch
+        self.authorize_batch = None
         self._blocked = False
         self._unconfirmed = False
         self._all_opened = False  # permanent for this service; never cleared by acknowledge
@@ -210,6 +211,14 @@ class ControlService:
         count = self._client.led_batch(updates)
         return self._result(True, "guide_pins", led={"count": count, "lit": len(guide), "pins": guide})
 
+    @property
+    def blocked(self) -> bool:
+        return self._blocked or self._unconfirmed or self._all_opened
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
     def mark_lost(self, error: JfError) -> None:
         """The device session ended outside this service (lease expiry, fault, reboot,
         lost transport). Intent is history only and no further write is allowed."""
@@ -275,6 +284,10 @@ class ControlService:
             "CONTROL_BLOCKED", "acknowledge_unresolved is required before further writes",
         ))
 
+    def signal_networks(self):
+        from .safety import networks
+        return networks(self._confirmed)
+
     def prepare_signal_batch(self, changes: list[dict[str, Any]]) -> PreparedSignalBatch:
         """Compile all requested signal edits against one confirmed state."""
         self.require_batch_state()
@@ -331,6 +344,10 @@ class ControlService:
 
     def apply_signal_batch(self, batch: PreparedSignalBatch) -> ControlResult:
         self.require_batch_state()
+        if self._profile.wire_board=="mini-revc":
+            if not self.authorize_batch:
+                raise HostError("NEEDS_CONFIRMATION","Use a reviewed session plan.")
+            self.authorize_batch(batch)
         result = self._apply_candidate("execute_plan", None, batch.switch_plan, batch.candidate)
         if result.ok:
             self._signal_nets = batch.signal_nets
@@ -341,6 +358,8 @@ class ControlService:
         """Return (router, plan, candidate, error); the confirmed state is never mutated."""
         router = None
         try:
+            if self._profile.wire_board == "mini-revc" and current_ma is not None:
+                raise HostError("UNSUPPORTED", "Rev C matrix is signal-only. Use the dedicated power controller.")
             paths = paths_for(current_ma)
             if operation == "delete" and current_ma is not None:
                 raise HostError("BAD_ARG", "current_ma is only for create and modify")
@@ -385,6 +404,8 @@ class ControlService:
         if error is not None:
             return self._result(False, operation, router=router, error=error)
 
+        if self._profile.wire_board=="mini-revc":
+            return self._result(False,operation,error=HostError("NEEDS_CONFIRMATION","Use a reviewed session plan."))
         result = self._apply_candidate(operation, router, plan, candidate)
         if result.ok:
             self._signal_nets -= {net_id}
@@ -397,8 +418,9 @@ class ControlService:
             if (result.kind in {"unresolved", "timeout", "transport"}
                     or result.state_changed in {"yes", "unknown"}):
                 self._blocked = True
-            # Even a known rejection supplies no fresh confirmation of the device.
-            self._unconfirmed = True
+            # A queried abort with the same boot, epoch and old shadow is definitive.
+            self._unconfirmed = not (result.error and result.error.code == "COMMIT_ABORTED"
+                                     and result.state_changed == "no")
             return self._result(False, operation, router=router, error=result.error, apply=result)
 
         self._confirmed = state_with_tags(candidate, plan.tags)
