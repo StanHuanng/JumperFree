@@ -144,6 +144,34 @@ class Safety(unittest.TestCase):
         self.assertEqual(sum(r.get("historical",False) for r in results),3)
         self.assertEqual(self.pipe.count("TXN COMMIT"),1)
 
+    def test_bias_review_release_and_replay(self):
+        def request(key="weak"):
+            return self.s.active.request(key, "bias", ["B3"])
+        self.assertEqual(self.ok(request())["approval"], "pending")
+        self.assertFalse(self.review(modes=["analog"])["ok"])
+        self.assertEqual(self.pipe.count("DIAG"), 0)
+        self.ok(self.review(modes=["disturb"]))
+        result = self.ok(request())
+        self.assertEqual(result["candidates"], ["high_impedance"])
+        self.assertEqual(result["elapsed_ms"], [4,8,12,16,20])
+        self.assertEqual(result["end_state"], "released")
+        self.assertTrue(self.ok(request())["historical"])
+        self.assertEqual(self.pipe.count("DIAG BIAS"), 1)
+        self.assertEqual(self.ok(request("other"))["approval"], "pending")
+        self.ok(self.review(modes=["disturb"]))
+        self.ok(self.s.layout_changed())
+        self.assertEqual(self.ok(request("other"))["approval"], "pending")
+        self.assertEqual(self.pipe.count("DIAG BIAS"), 1)
+
+    def test_bias_rejects_whole_net_driver_and_old_device(self):
+        pid=self.ok(self.s.plan("create","line",["A3","B3"],guide=True))["plan_id"]
+        self.ok(self.review(dict(A3="push_pull")))
+        self.ok(self.s.execute(pid))
+        self.assertFalse(self.s.active.request("one","bias",["B3"])["ok"])
+        self.s._guard.features.discard("bias")
+        self.assertEqual(self.s.active.request("two","bias",["A4"])["error"]["code"],"UNSUPPORTED")
+        self.assertEqual(self.pipe.count("DIAG"),0)
+
     def test_diagnose_only_authorized_window_once(self):
         nodes = ["A1", "B2", "B3"]
         self.assertEqual(self.s.capture_signals(nodes, 1000000)["error"]["code"], "NEEDS_CONFIRMATION")

@@ -11,7 +11,7 @@ add_executable(${NAME}
     ${BASE}/startup/startup_stm32f103xb.s
     ${BASE}/app/Src/system_stm32f1xx.c ${BASE}/app/Src/syscalls.c
     ../../src/jf2_state.c ../../src/jf2_protocol.c ../../src/jf2_crc.c
-    supervisor.c routing.c controller.c sense.c boot_light.c inhibit_f103.c main.c peripherals.c)
+    supervisor.c routing.c controller.c sense.c diag.c boot_light.c inhibit_f103.c main.c peripherals.c)
 target_compile_definitions(${NAME} PRIVATE STM32F103xB JF2_MINI_REVC)
 if(RC_LOAD_TRIAL)
     target_compile_definitions(${NAME} PRIVATE RC_LOAD_TRIAL)

@@ -29,7 +29,7 @@ test-mini: host-mini
 # Run the Mini controller on the host, including power-loss and LED handover tests.
 MINI_BOARD = boards/mini-revc
 MINI_CONTROLLER = src/jf2_protocol.c src/jf2_state.c src/jf2_crc.c \
-	$(addprefix $(MINI_BOARD)/,supervisor.c routing.c controller.c sense.c boot_light.c integration.c)
+	$(addprefix $(MINI_BOARD)/,supervisor.c routing.c controller.c sense.c diag.c boot_light.c integration.c)
 .PHONY: test-mini-startup
 test-mini-startup: build/mini_startup_test
 	./build/mini_startup_test

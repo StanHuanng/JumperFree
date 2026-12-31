@@ -255,7 +255,7 @@ def _public_call(tool, handler, session, **kwargs):
     if tool in part_input.TOOLS:
         return public_payload(handler(session,**kwargs))
     if (tool in ("show_board","show_waveform","update_view","close_view","guide_leds",
-                 "plan_circuit","plan_net_change","guide_pins","scan_voltages","capture_signals","measure_voltage","show_light_preset","execute_plan")
+                 "plan_circuit","plan_net_change","guide_pins","scan_voltages","capture_signals","measure_voltage","show_light_preset","execute_plan","run_diagnostic")
             and hasattr(session,"parts") and session.parts.busy()):
         return part_input.failure("BUSY","Finish the parts sheet first.")
     result = public_payload(handler(session, **kwargs))
@@ -268,7 +268,7 @@ def _public_call(tool, handler, session, **kwargs):
         try:
             session.views.observe(tool,result,session._lost is not None)
             if tool in ("guide_leds","plan_circuit","plan_net_change","measure_voltage","scan_voltages",
-                        "capture_signals") and (result.get("approval")=="pending" or
+                        "capture_signals","run_diagnostic") and (result.get("approval")=="pending" or
                         (result.get("error") or {}).get("code")=="NEEDS_CONFIRMATION"):
                 card=session.review_card()
                 if card:

@@ -193,6 +193,7 @@ class MiniSafety:
         if not p or self.permit:
             return None
         return dict(ticket=p["ticket"],mode=p["mode"],nodes=list(p["nodes"]),
+                    task=deepcopy(p.get("task")),
                     expires_in=max(0,int(p["expires"]-self.clock())),
                     changes=deepcopy(p["changes"]),led=deepcopy(p["led"]),
                     known={n:vars(self.facts[n]).copy() for n in p["nodes"] if n in self.facts},
@@ -219,7 +220,8 @@ class MiniSafety:
                 "PIN_UNKNOWN","Verify all missing pins.")
         facts={**self.facts,**{k:Pin.from_user(v) for k,v in pins.items()}}
         modes=answer["modes"]
-        require(type(modes) is list and all(isinstance(m,str) and m in MODES for m in modes) and
+        allowed={"disturb"} if p.get("task") else MODES
+        require(type(modes) is list and all(isinstance(m,str) and m in allowed for m in modes) and
                 (not p["mode"] or p["mode"] in modes),"MODE_UNKNOWN","Check requested measurements.")
         minutes=answer["minutes"]
         require(type(minutes) is int and 1<=minutes<=1440,"BAD_ARG","Choose a duration of 1 to 1440 minutes.")
@@ -227,11 +229,21 @@ class MiniSafety:
         plan=self.lookup(p["plan_id"]) if p["plan_id"] else None
         target=networks(plan.batch.candidate) if plan else old
         check_networks(old,target,facts,complete=True)
-        for mode in modes:
+        for mode in ([] if p.get("task") else modes):
             for n in p["nodes"]:
                 check_probe(target,[n],mode,facts)
         now=self.clock()
         until=self.running_until or now+minutes*60
+        if p.get("task"):
+            from .active import check_task
+            require(modes==["disturb"],"NEEDS_CONFIRMATION","Confirm the exact interruption.")
+            check_task(p["task"],old,facts)
+            self.facts=facts
+            self.running_until=until
+            self.active_ticket=ticket
+            self.permit=dict(task=deepcopy(p["task"]),until=min(p["expires"],until),
+                             ticket=ticket)
+            return
         scope={n:self.scopes.get(n,frozenset())|frozenset(modes) for n in p["nodes"]}
         self.active_ticket=ticket
         if plan:

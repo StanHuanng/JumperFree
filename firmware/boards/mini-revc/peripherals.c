@@ -7,6 +7,21 @@ static uint8_t pixels[48][3], slots[4+48*24+180];
 static bool dirty=true, sending;
 static uint32_t sent;
 
+void hw_bias(int direction)
+{
+    __disable_irq();
+    if (hw_trip()) direction=0;
+    if (direction) GPIOB->BSRR=direction>0 ? BIT(3) : BIT(19);
+    GPIOB->CRL=(GPIOB->CRL & ~(15u<<12)) | ((direction ? 2u : 4u)<<12);
+    __enable_irq();
+}
+
+bool hw_sources_off(void)
+{
+    return ((GPIOB->CRL>>12)&15u)==4 && (GPIOB->CRL>>24)==0x44 &&
+           (GPIOB->CRH&15u)==4;
+}
+
 void hw_led(unsigned pixel,uint8_t r,uint8_t g,uint8_t b)
 {
     if (pixel>=48) return;

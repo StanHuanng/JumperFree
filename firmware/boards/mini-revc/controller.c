@@ -49,6 +49,7 @@ static bool advance(Controller *c,RcEvent event,RcPlan plan)
 static void all_open(void *ctx)
 {
     Controller *c=ctx;
+    if (c->job.kind==DIAGNOSTIC) diag_end(c,"aborted");
     hw_off();
     hw_lease(0,0);
     c->job.attached=0; /* matrix already held in reset */
@@ -214,6 +215,7 @@ static bool request(void *ctx,const char *tokens,size_t count)
         return true;
     }
     if (!leased(c)) return jf2_error(d,"SAFE_MODE","HELLO and LEASE required");
+    if (!strcmp(tokens,"DIAG")) return diag_request(c,&r);
     if (!strcmp(tokens,"PWR")) {
         if (!strcmp(sub,"PLAN")) return plan_request(c,&r);
         if (count==2 && !strcmp(sub,"END")) {
@@ -331,7 +333,8 @@ void control_poll(Controller *c,RcSample a)
     }
     power_poll(c);
     if (hw_trip()) { jf2_fault_hw(d,true); return; }
-    if (c->job.kind) sense_poll(c);
+    if (c->job.kind==DIAGNOSTIC) diag_poll(c);
+    else if (c->job.kind) sense_poll(c);
     if (c->playing && c->sup.state==RC_IDLE && hw_off_confirmed() &&
         hw_now()-c->light_tick>=40) {
         c->light_tick=hw_now();

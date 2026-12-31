@@ -46,7 +46,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in listed["result"]["tools"]], [
             "describe_board", "get_state", "plan_net_change", "plan_circuit", "guide_leds", "guide_pins",
             "execute_plan", "exercise_signal_net", "all_open", "measure_voltage", "scan_voltages", "capture_signals",
-            "diagnose"])
+            "run_diagnostic", "diagnose"])
         self.assertEqual(self.device.epoch, 0)  # listing never touches the board
 
     def test_no_tool_exposes_crosspoints_or_registers(self):
@@ -55,7 +55,8 @@ class ServerTests(unittest.TestCase):
             # Net intent, plan ids, a load current and a node to measure: never a BUS or crosspoint.
             self.assertLessEqual(props, {"action", "name", "nodes", "plan_id", "current_ma", "node", "window_ms",
                                          "signal_changes", "pins", "quick", "guide", "rate", "frames", "raw",
-                                         "symptom", "target", "record", "capture_id", "address", "i2c", "capture"})
+                                         "symptom", "target", "record", "capture_id", "address", "i2c", "capture",
+                                         "request_id"})
             self.assertFalse(schema["inputSchema"]["additionalProperties"])
 
     def test_bad_requests_are_protocol_errors(self):

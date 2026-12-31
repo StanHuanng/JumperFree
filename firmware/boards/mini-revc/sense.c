@@ -49,6 +49,7 @@ static void detach(RcJob *j)
 
 void sense_cancel(Controller *c)
 {
+    if (c->job.kind==DIAGNOSTIC) diag_end(c,"cancelled");
     if (c->job.kind) detach(&c->job);
     c->job.kind=NONE;
     if (c->pending) {

@@ -200,7 +200,7 @@ static void info(Jf2Device *d)
                d->hw.survey ? ",scan" : "",JF2_X_SHARED ? ",snap" : "",JF2_CHIPS,d->boot,d->epoch,
                mode_name(d->mode),reset_name(d->reset_cause));
 #ifdef JF2_MINI_REVC
-    if (d->hw.request) jf2_append(d," ext=power,meas,scan,pair,capture,mon,bootled");
+    if (d->hw.request) jf2_append(d," ext=power,meas,scan,pair,capture,mon,bootled,bias");
 #endif
 }
 
@@ -449,7 +449,7 @@ bool jf2_dispatch(Jf2Device *d, const Jf2Request *r)
 #ifdef JF2_MINI_REVC
     if (d->hw.request && (!strcmp(cmd,"PWR") || !strcmp(cmd,"MEAS") || !strcmp(cmd,"SCAN") ||
         !strcmp(cmd,"PAIR") || !strcmp(cmd,"CAP") || !strcmp(cmd,"READ") ||
-        !strcmp(cmd,"MON") || !strcmp(cmd,"SELFTEST") || !strcmp(cmd,"BOOTLED")))
+        !strcmp(cmd,"DIAG") || !strcmp(cmd,"MON") || !strcmp(cmd,"SELFTEST") || !strcmp(cmd,"BOOTLED")))
         return d->hw.request(d->hw.ctx,r->body,r->count);
 #endif
     uint32_t value=0;

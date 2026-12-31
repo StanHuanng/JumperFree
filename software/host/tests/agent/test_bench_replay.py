@@ -53,6 +53,15 @@ class BenchReplay(unittest.TestCase):
         words = [int(c, 16) >> shift for c in packed for shift in (0, 2)]
         return [[w & 1 for w in words], [(w >> 1) & 1 for w in words]]
 
+    def test_bias_candidates(self):
+        from jumperfree.agent.active import bias_candidates
+        groups = {}
+        for row in self.rows("bias.csv"):
+            idle = int(row["idle_mV"])
+            groups[row["clip"]] = bias_candidates(idle, int(row["down_mV"]), int(row["up_mV"]), idle)
+        self.assertEqual({n for n,c in groups.items() if "pull_up" in c}, {"B21","B22"})
+        self.assertEqual(sum(c == ["high_impedance"] for c in groups.values()), 10)
+
     def test_pulse_matrix(self):
         _, pairs, frames = self.paired("clocked-205222", 256)
         counts = [p for p in pairs if p[1] == "2"]

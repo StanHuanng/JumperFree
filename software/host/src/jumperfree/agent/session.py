@@ -36,6 +36,7 @@ from ..service import diagnostics
 from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
 from .mini import MiniSafety
+from .active import Active
 from ..service.safety import clips, ordinary, require
 
 LEASE_MS = 5000
@@ -87,6 +88,7 @@ class AgentSession:
         self._stop_receipt: dict[str, Any] | None = None
         self._probe_active = False
         self._guard = MiniSafety(self)
+        self.active = Active(self)
         self._thread: threading.Thread | None = None
         self._transport: Transport | None = None
         self._client: DeviceClient | None = None

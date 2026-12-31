@@ -5,7 +5,14 @@
 #include "routing.h"
 
 typedef struct { uint8_t clip, bus, y; bool temp; } Probe;
-typedef enum { NONE, MEASURE, PAIR, SCAN, CAPTURE } JobKind;
+typedef enum { NONE, MEASURE, PAIR, SCAN, CAPTURE, DIAGNOSTIC } JobKind;
+typedef struct {
+    uint32_t id, epoch, started, last, at[5];
+    int mv[5];
+    const char *result;
+    uint8_t clip, stage;
+    bool bridge, released;
+} RcDiagnostic;
 typedef struct {
     JobKind kind;
     uint8_t clips[48], count,index,attached;
@@ -21,6 +28,7 @@ typedef struct {
     RcSupervisor sup;
     RcSample sample;
     RcJob job;
+    RcDiagnostic diag;
     RcCapture capture;
     Probe feedback[2];
     uint32_t last, high, ack, fault, phase_at, cap_ticks, cap_crc;
@@ -41,3 +49,6 @@ void probe_off(Probe *p);
 void sense_poll(Controller *c);
 void sense_cancel(Controller *c);
 bool signal_ready(Controller *c);
+bool diag_request(Controller *c,const Jf2Request *r);
+void diag_poll(Controller *c);
+void diag_end(Controller *c,const char *result);

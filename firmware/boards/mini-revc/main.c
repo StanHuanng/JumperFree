@@ -20,6 +20,14 @@ void *_sbrk(ptrdiff_t delta)
 static Controller app;
 static volatile uint32_t now, reason, lease_at, lease_ms, last_sample;
 static volatile bool enabled, watching;
+static volatile bool drive_watch;
+static volatile uint32_t drive_since;
+
+void hw_drive_guard(bool enable)
+{
+    drive_since=now;
+    drive_watch=enable;
+}
 #ifdef RC_LOAD_TRIAL
 static volatile uint32_t boost_at;
 #endif
@@ -39,6 +47,7 @@ void hw_clear(void)
 }
 void hw_abort(uint32_t source)
 {
+    rc_release_probes();
     rc_cut_outputs();
     enabled=false;
     reason|=source;
@@ -55,6 +64,7 @@ void SysTick_Handler(void)
 {
     ++now;
     if (!watching) return;
+    if (drive_watch && now-drive_since>=8) hw_abort(HW_TIMER);
     if (!(GPIOC->IDR&BIT(13))) hw_abort(HW_PIN);
     if (now-last_sample>=15) hw_abort(HW_STALE);
     if (enabled && (!lease_ms || now-lease_at>=lease_ms)) hw_abort(HW_TIMER);
@@ -77,6 +87,7 @@ static void fatal(void) __attribute__((noreturn));
 static void fatal(void)
 {
     __disable_irq();
+    rc_release_probes();
     rc_cut_outputs();
     for (;;) {} /* watchdog */
 }

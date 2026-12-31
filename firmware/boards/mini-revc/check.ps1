@@ -34,7 +34,7 @@ try {
     }
     foreach ($case in @('safe','load')) {
         $flags = $common + $core + $board + @('-O2','-D__USE_MINGW_ANSI_STDIO=1',
-            'controller.c','sense.c','boot_light.c','integration.c','-o',"build/$case-test.exe")
+            'controller.c','sense.c','diag.c','boot_light.c','integration.c','-o',"build/$case-test.exe")
         $load='OFF'
         if ($case -eq 'load') { $flags+='-DRC_LOAD_TRIAL'; $load='ON' }
         Invoke-CheckedCommand gcc $flags

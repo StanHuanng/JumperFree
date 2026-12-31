@@ -20,6 +20,11 @@ static uint64_t load;
 static char reply[1026];
 static unsigned total,checks;
 static int dma;
+static int bias;
+static bool driving, bad_release;
+void hw_bias(int direction) { bias=direction; }
+void hw_drive_guard(bool enable) { driving=enable; }
+bool hw_sources_off(void) { return !bias && !bad_release; }
 static uint8_t pixels[48][3];
 
 uint32_t hw_now(void) { return ms; }
@@ -27,7 +32,7 @@ uint32_t hw_trip(void) { return trip; }
 void hw_clear(void) { trip=0; }
 void hw_off(void) { active=boost=false; load=0; memset(points,0,sizeof points); }
 bool hw_off_confirmed(void) { return !active && !boost && !load; }
-void hw_abort(uint32_t cause) { trip|=cause; hw_off(); }
+void hw_abort(uint32_t cause) { bias=0; trip|=cause; hw_off(); }
 void hw_lease(uint32_t at,uint32_t length) { (void)at; (void)length; }
 bool hw_matrix(void) { active=!trip; return active; }
 bool hw_switch(unsigned k,unsigned x,unsigned y,bool on)
@@ -67,7 +72,7 @@ int hw_complete(void) { return dma; }
 static RcSample sample(void)
 {
     return (RcSample){.vdda=3275,.v5=5240,.vee=-6900,.id=2048,.battery=3682,
-        .a=(load&1)?3410:2501,.b=(load&2)?0:2503,.at=ms,.valid=true,.pg=boost,.off=!active};
+        .a=(load&1)?3410:2501,.b=bias<0?170:bias>0?3200:(load&2)?0:2503,.at=ms,.valid=true,.pg=boost,.off=!active};
 }
 static void step(unsigned n)
 {
@@ -101,6 +106,47 @@ static void commit(const char *want)
     snprintf(cmd,sizeof cmd,"JF2 TXN COMMIT 1 1 %08x\n",
              (unsigned)jf2_operations_crc(c.jf.txn.ops,c.jf.txn.count));
     ask(cmd,want);
+}
+static void diagnostic_tests(void)
+{
+    init();
+    ask("JF2 DIAG CAPS\n","next=1");
+    ask("JF2 DIAG BIAS 1 4660 1 0\n","ERR");
+    ask("JF2 DIAG BIAS 1 4660 0 48\n","ERR");
+    c.sensing=true;
+    ask("JF2 DIAG BIAS 1 4660 0 4\n","BUSY");
+    c.sensing=false;
+    assert(!active);
+    ask("JF2 DIAG BIAS 1 4660 0 4\n","pending");
+    step(5); assert(bias==-1 && driving);
+    ask("JF2 DIAG BIAS 1 4660 0 4\n","pending");
+    ask("JF2 CAP 100000 0 1\n","BUSY");
+    step(15);
+    ask("JF2 DIAG GET 1\n","result=ok released=1 n=5");
+    expect("v1=170 t1=8"); expect("v3=3200 t3=16");
+    ask("JF2 DIAG BIAS 1 4660 0 4\n","result=ok");
+    ask("JF2 DIAG BIAS 1 4660 0 5\n","BUSY");
+    assert(!bias && !driving && c.job.kind==NONE && !points[6][15][6]);
+    ask("JF2 MEAS 1 0\n",NULL); step(32); expect("OK MEAS");
+    for (unsigned phase=0;phase<5;phase++) for (unsigned cause=0;cause<5;cause++) {
+        init();
+        if (cause==2) ask("JF2 LEASE 25\n","OK LEASE");
+        if (cause==2) step(24-phase*4);
+        ask("JF2 DIAG BIAS 1 4660 0 0\n","pending");
+        step(phase*4);
+        if (!cause) ask("JF2 DIAG CANCEL 1\n","cancelled released=1");
+        if (cause==1) hw_abort(HW_LINK);
+        if (cause==3) ms+=9;
+        if (cause==4) hw_abort(HW_RESET);
+        step(1);
+        assert(!bias && !driving && c.job.kind==NONE && !points[6][15][5] && !points[6][15][6]);
+        if (cause) assert(!active);
+    }
+    init();
+    ask("JF2 DIAG BIAS 1 4660 0 1\n","pending");
+    step(5); bad_release=true; step(4); bad_release=false;
+    assert(!active && !bias && !c.diag.released);
+    trip=0;
 }
 static void tests(void)
 {
@@ -309,6 +355,7 @@ static void boot_tests(void)
 }
 int main(int argc,char **argv)
 {
+    diagnostic_tests();
     tests();
     boot_tests();
     if (argc>1 && !strcmp(argv[1],"bench")) bench();
@@ -322,7 +369,7 @@ int main(int argc,char **argv)
             control_recv(&c,(uint8_t *)line,strlen(line));
             for (int i=0;i<1200 && total==prev;++i) step(1);
             if (total!=prev) fputs(reply,stdout);
-            fflush(stdout); step(c.job.kind==CAPTURE?40:2);
+            fflush(stdout); step(c.job.kind==CAPTURE || c.job.kind==DIAGNOSTIC?40:2);
         }
     }
     return 0;

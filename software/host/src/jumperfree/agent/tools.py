@@ -93,6 +93,10 @@ TOOL_DESCRIPTIONS = {
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
     "capture_signals": bursts.describe(bursts.MINI) + ". Raw adds base64. Returns capture_id.",
+    "run_diagnostic": (
+        "Only for an explicitly requested, interruptible signal test. Request a one-shot Studio "
+        "review of all pins. Wait for local approval, then repeat the identical arguments and ID. "
+        "Bias briefly applies weak pulls. Never retry with another ID or assume device identity."),
     "diagnose": (
         "Analyze one historical capture_id or provided record, without opening a port or Studio. "
         "For I2C supply i2c=[SCL,SDA] and optionally the expected 7-bit address. "
@@ -170,6 +174,11 @@ TOOL_SCHEMAS = {
             "quick": {"type": "boolean", "description": "Allow a firmware-accelerated coarse survey."},
         }, [])),
         ("capture_signals", bursts.schema(bursts.MINI)),
+        ("run_diagnostic", _schema({
+            "request_id": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+            "action": {"type":"string","enum":["bias"]},
+            "nodes": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":1},
+        }, ["request_id","action","nodes"])),
         ("diagnose", _schema({
             "symptom": {"type": "string", "minLength": 1, "maxLength": 160},
             "target": {"type": "string", "minLength": 1, "maxLength": 160},
@@ -187,6 +196,10 @@ TOOL_SCHEMAS = {
         }, ["symptom", "target"])),
     )
 }
+
+
+def run_diagnostic(session: AgentSession, **kwargs) -> dict[str, Any]:
+    return session.active.request(**kwargs)
 
 
 def diagnose(session: AgentSession, symptom: str, target: str, **kwargs) -> dict[str, Any]:

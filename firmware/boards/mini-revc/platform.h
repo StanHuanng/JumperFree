@@ -26,3 +26,6 @@ bool hw_send(const uint8_t *bytes,size_t length);
 bool hw_burst(RcCapture *buf,bool logic,unsigned ticks);
 int hw_complete(void);
 void hw_cancel(void);
+void hw_bias(int direction);
+bool hw_sources_off(void);
+void hw_drive_guard(bool enable);
