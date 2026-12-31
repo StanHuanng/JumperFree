@@ -179,11 +179,16 @@ function reviewForm(d){
    <strong>${c.after.length?'接　'+esc(c.after.join(' · ')):'断开'}</strong></div>`).join('')
  const mode=(key,text)=>`<label><input type="checkbox" name="probe" value="${key}" ${r.mode===key?'required':''}>${text}${r.mode===key?' · 本次':''}</label>`
  const panel=card.querySelector('aside')
- const test=r.task?.action==='bias'?'100 kΩ 弱下拉与上拉':''
+ const job=r.task
+ const test=job?.action==='bias'?'100 kΩ 弱下拉与上拉':
+            job?.action==='i2c'?'地址应答 · 0x'+Number(job.address).toString(16).toUpperCase():
+            job?.action==='pwm'?'10 kHz · 均值 '+Number(job.target_mv)+' mV':''
+ const permit=job?.action==='i2c'?'已核对器件卡与地址，原主机静默或已隔离。仅发一次地址，不写数据。':
+              job?.action==='pwm'?'允许最多 4 段脉冲，按波形均值调整，每段结束释放。':'允许本次弱偏置。'
  surface.querySelector('h1').textContent=test|| (r.mode?'核对测点':'核对插接')
  panel.innerHTML=`<form id="reviewForm">
  <fieldset disabled><h2>${r.mode?'测量范围':'本次连接'}</h2>${delta}${pins}
- <div class="probe-perms">${test?'<label><input type="checkbox" required name="probe" value="disturb">允许本次短暂扰动。整网已静默，无复位、启动或共享脚。</label>':mode('analog','电压与模拟波形')+mode('logic','逻辑波形 · 3.3 V')}</div>
+ <div class="probe-perms">${test?'<label><input type="checkbox" required name="probe" value="disturb">'+permit+'整网已静默，无复位、启动或共享脚。</label>':mode('analog','电压与模拟波形')+mode('logic','逻辑波形 · 3.3 V')}</div>
  <label class="duration">${r.remaining==null?'运行时长':'沿用剩余时长'}
  <input type="number" min="1" max="1440" name="minutes" required value="${r.remaining==null?30:Math.max(1,Math.ceil(r.remaining/60))}" ${r.remaining==null?'':'readonly'}> 分钟</label>
  <label class="conditions"><input type="checkbox" name="conditions" required>

@@ -56,7 +56,7 @@ class ServerTests(unittest.TestCase):
             self.assertLessEqual(props, {"action", "name", "nodes", "plan_id", "current_ma", "node", "window_ms",
                                          "signal_changes", "pins", "quick", "guide", "rate", "frames", "raw",
                                          "symptom", "target", "record", "capture_id", "address", "i2c", "capture",
-                                         "request_id"})
+                                         "request_id", "card_id", "target_mv"})
             self.assertFalse(schema["inputSchema"]["additionalProperties"])
 
     def test_bad_requests_are_protocol_errors(self):

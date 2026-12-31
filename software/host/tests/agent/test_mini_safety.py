@@ -144,6 +144,41 @@ class Safety(unittest.TestCase):
         self.assertEqual(sum(r.get("historical",False) for r in results),3)
         self.assertEqual(self.pipe.count("TXN COMMIT"),1)
 
+    def test_pwm_feedback_releases_every_round(self):
+        def run():
+            return self.s.active.request("pulse","pwm",["A2"],target_mv=1100)
+        self.assertEqual(self.ok(run())["approval"],"pending")
+        self.ok(self.review(modes=["disturb"]))
+        result=self.ok(run())
+        self.assertTrue(result["converged"],result)
+        self.assertEqual(self.pipe.count("DIAG PWM"),2)
+        self.assertFalse(result["sustained"])
+        self.assertEqual(result["end_state"],"released")
+        self.assertTrue(run()["historical"])
+        self.assertEqual(self.pipe.count("DIAG PWM"),2)
+
+    def test_card_scoped_address_and_nack(self):
+        self.s.active.cards={"screen": (61,)}
+        def call(key="check", address=61):
+            return self.s.active.request(key,"i2c",["A2","B3"],card_id="screen",address=address)
+        self.assertFalse(call(address=60)["ok"])
+        self.assertEqual(self.pipe.frames,[])
+        self.assertEqual(self.ok(call())["approval"],"pending")
+        def accept():
+            pins={n:dict(name=label,role="open_drain",mv=3300,basis="held",pullup=True)
+                  for n,label in zip(["A2","B3"],["SCL","SDA"]) if n not in self.s._guard.facts}
+            return self.s.local_review(self.s.review_card()["ticket"],
+                                       dict(pins=pins,modes=["disturb"],minutes=5,conditions=True))
+        self.ok(accept())
+        self.pipe.alter=lambda cmd,data:data.replace(b"result=ack ",b"result=nack ")
+        self.assertEqual(self.ok(call())["response"],"nack")
+        self.assertEqual(self.ok(call("next"))["approval"],"pending")
+        self.ok(accept())
+        self.pipe.alter=lambda cmd,data:data
+        self.assertEqual(self.ok(call("next"))["response"],"ack")
+        self.assertEqual(self.pipe.count("DIAG I2C"),2)
+        self.assertEqual(self.pipe.count("PWR PLAN")+self.pipe.count("TXN BEGIN"),0)
+
     def test_bias_review_release_and_replay(self):
         def request(key="weak"):
             return self.s.active.request(key, "bias", ["B3"])

@@ -30,6 +30,21 @@ def pages(logic=True, word=None):
 
 
 class FormalCapture(unittest.TestCase):
+    def test_feedback_refuses_false_convergence_and_unreachable_target(self):
+        from jumperfree.service.feedback import regulate
+        def step(setting, deadline):
+            return dict(id="one",setting=setting,mv=1000,valid=False,released=True,power_ok=True)
+        self.assertFalse(regulate("pwm",step,1000)["converged"])
+        self.assertEqual(regulate("pwm",lambda s,t:dict(step(s,t),valid=True),1600)["reason"],
+                         "invalid_evidence")
+        self.assertEqual(regulate("dac",lambda s,t:dict(step(s,t),valid=True,id=str(s),mv=200+s*300),
+                                  3200)["reason"], "unreachable")
+        with self.assertRaises(HostError):
+            regulate("pwm",lambda s,t:dict(step(s,t),released=False),1000)
+        with self.assertRaises(HostError):
+            regulate("pwm",lambda s,t:dict(step(s,t),power_ok=False),1000)
+        self.assertEqual(regulate("pwm",step,1000,clock=iter([0,0,9]).__next__)["reason"],"timeout")
+
     def test_actual_timebase_and_conversion(self):
         for logic in (True, False):
             nodes = ["A1", "B1", "B2"][:3 if logic else 2]

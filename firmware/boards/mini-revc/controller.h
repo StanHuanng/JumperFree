@@ -6,8 +6,14 @@
 
 typedef struct { uint8_t clip, bus, y; bool temp; } Probe;
 typedef enum { NONE, MEASURE, PAIR, SCAN, CAPTURE, DIAGNOSTIC } JobKind;
+typedef enum { WEAK, ADDRESS, PULSE } RcAction;
 typedef struct {
     uint32_t id, epoch, started, last, at[5];
+    RcAction action;
+    unsigned second, value;
+    uint32_t sum;
+    int vdda;
+    unsigned minimum, maximum;
     int mv[5];
     const char *result;
     uint8_t clip, stage;

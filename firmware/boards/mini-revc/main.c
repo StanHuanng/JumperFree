@@ -47,6 +47,7 @@ void hw_clear(void)
 }
 void hw_abort(uint32_t source)
 {
+    hw_drive_off();
     rc_release_probes();
     rc_cut_outputs();
     enabled=false;

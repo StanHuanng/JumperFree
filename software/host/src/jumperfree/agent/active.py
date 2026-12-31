@@ -4,13 +4,15 @@ import re
 import time
 
 from ..host import HostError
+from ..service.feedback import regulate
 from ..service.safety import check_networks, check_probe, clips, ordinary, require
 
 RESERVED = re.compile(r"reset|n?rst|boot|power|enable|wake|swd|jtag|^en\d*$|复位|启动|使能|供电", re.I)
 
 
-def bias_candidates(idle, down, up, final):
-    if abs(final-idle) > 250 or min(idle, down, up, final) < -100 or max(idle, down, up, final) > 3500:
+def bias_candidates(idle, down, up, final=None):
+    if (final is not None and (abs(final-idle) > 250 or not -100 <= final <= 3500)
+            or min(idle, down, up) < -100 or max(idle, down, up) > 3500):
         return ["insufficient"]
     if down < 600 and up > 2700 and up-down >= 2400:
         return ["high_impedance"]
@@ -21,8 +23,17 @@ def bias_candidates(idle, down, up, final):
 
 def specification(action, nodes, options):
     clips(nodes)
-    require(action == "bias" and len(nodes) == 1 and not options, "BAD_ARG",
-            "Bias requires one signal Clip.")
+    if action == "i2c":
+        require(len(nodes)==2 and set(options)=={"address","card_id"}
+                and type(options["address"]) is int and 8<=options["address"]<=119
+                and isinstance(options["card_id"],str) and 1<=len(options["card_id"])<=80,
+                "BAD_ARG", "Specify a card, its address, SCL then SDA.")
+    elif action == "pwm":
+        require(len(nodes)==1 and set(options)=={"target_mv"} and type(options["target_mv"]) is int
+                and 200<=options["target_mv"]<=3100, "BAD_ARG", "Specify a reachable PWM mean.")
+    else:
+        require(action == "bias" and len(nodes) == 1 and not options, "BAD_ARG",
+                "Bias requires one signal Clip.")
     return dict(action=action, nodes=list(nodes), **options)
 
 
@@ -47,13 +58,23 @@ def check_task(task, nets, facts):
         require(pin is not None and pin.mv == 3300 and not RESERVED.search(pin.name),
                 "PIN_UNSAFE", "Check every pin on the signal.")
         ordinary(pin.name)
-        require(pin.role in ("input", "high_z"), "OUTPUT_CONFLICT", "A driver may be active.")
+        if task["action"]=="i2c":
+            require(pin.role=="high_z" or (pin.role=="open_drain" and pin.pullup),
+                    "PULLUP_UNKNOWN", "Verify open-drain mode and external pull-ups.")
+        else:
+            require(pin.role in ("input", "high_z"), "OUTPUT_CONFLICT", "A driver may be active.")
+    if task["action"]=="i2c":
+        for name, expected in zip(task["nodes"], ("SCL","SDA")):
+            pin=facts[name]
+            require(pin.name.strip().upper()==expected and pin.role=="open_drain" and pin.pullup,
+                    "PIN_UNSAFE","Confirm SCL then SDA and existing pull-ups.")
 
 
 class Active:
     def __init__(self, session):
         self.s = session
         self.receipts = {}
+        self.cards = {}
 
     def request(self, request_id, action, nodes, **options):
         s = self.s
@@ -64,6 +85,9 @@ class Active:
                         re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", request_id),
                         "BAD_ARG", "Select Mini and provide a unique request ID.")
                 task = dict(specification(action, nodes, options), request_id=request_id)
+                if action=="i2c":
+                    require(task["address"] in self.cards.get(task["card_id"], ()),
+                            "CARD_UNKNOWN","Address-only probe not allowed by this device card.")
                 if request_id in self.receipts:
                     old, result = self.receipts[request_id]
                     require(task == old, "REQUEST_CONFLICT", "Request ID already used.")
@@ -71,7 +95,10 @@ class Active:
                 require(len(self.receipts)<128, "BUSY", "Diagnostic session limit reached.")
             except HostError as exc:
                 return s._error(operation, exc)
-            return s._locked(operation, lambda: self._review_or_run(task))
+            result = s._locked(operation, lambda: self._review_or_run(task))
+            if request_id in self.receipts:
+                self.receipts[request_id] = task, deepcopy(result)
+            return result
 
     def _review_or_run(self, task):
         s, key = self.s, task["request_id"]
@@ -114,7 +141,7 @@ class Active:
         finally:
             g.inflight = None
 
-    def exchange(self, task, *extra):
+    def exchange(self, task, *extra, deadline=None):
         s, g = self.s, self.s._guard
         g.verify()
         link = s._rev_c()
@@ -123,6 +150,13 @@ class Active:
             seq = int(caps["next"])
             require(0 < seq <= 0xffffffff and caps["timeout_ms"] == "32" and caps["bias_ms"] == "4",
                     "UNSUPPORTED", "Unexpected diagnostic limits.")
+            if task["action"]=="i2c":
+                require(caps.get("i2c")=="address","UNSUPPORTED","Address probe unavailable.")
+            if task["action"]=="pwm":
+                require((caps.get("pwm_hz"),caps.get("duty_min"),caps.get("duty_max"))==("10000","50","950"),
+                        "UNSUPPORTED","Unexpected PWM limits.")
+            if deadline is not None:
+                require(time.monotonic()+.04 < deadline,"AUTH_EXPIRED","Feedback deadline reached.")
             pins = [str(s._clip_data(n, s._profile.nodes)["flip"]) for n in task["nodes"]]
             boot, epoch = s._client.boot, str(g.control.epoch)
             cmd = ("DIAG", task["action"].upper(), str(seq), str(int(boot,16)), epoch, *pins, *map(str,extra))
@@ -139,13 +173,40 @@ class Active:
                 time.sleep(.024)
                 s._boundary()
                 receipt = link.request(("DIAG", "GET", str(seq))).kv
-            require(receipt["released"] == "1" and receipt["result"] == "ok",
+            valid = ("ack","nack") if task["action"]=="i2c" else ("ok",)
+            require(receipt["released"] == "1" and receipt["result"] in valid,
                     "STATE_MISMATCH", "Diagnostic did not confirm release.")
             return receipt
         except (KeyError, ValueError, TypeError) as exc:
             raise HostError("STATE_MISMATCH", "Invalid diagnostic receipt.") from exc
 
+    def pwm_sample(self, task, duty, deadline):
+        r = self.exchange(task, duty, deadline=deadline)
+        try:
+            ref, low, high, total = (int(r[k]) for k in ("vdda","lo","hi","sum"))
+            require(3100 < ref < 3500 and int(r["duty"])==duty and
+                    0 < low < high < 4095 and low*256 <= total <= high*256,
+                    "STATE_MISMATCH","Invalid PWM measurement.")
+        except (KeyError, ValueError) as exc:
+            raise HostError("STATE_MISMATCH","Missing PWM samples.") from exc
+        def mv(code):
+            return (code/4095-.5592)*ref/.2516
+        valid = -100 <= mv(low) <= 500 and 2700 <= mv(high) <= 3500
+        self.s._guard.probe_done()
+        return dict(setting=duty, id=r["id"], mv=mv(total/256), power_ok=True,
+                    released=True, valid=valid)
+
     def perform(self, task):
+        if task["action"]=="i2c":
+            r = self.exchange(task, task["address"])
+            require(r.get("address")==str(task["address"]), "STATE_MISMATCH","Unexpected address.")
+            self.s._guard.probe_done()
+            return dict(end_state="released",task_id=r["id"],address=task["address"],
+                        response=r["result"], extra_pullup=False, function="unknown")
+        if task["action"]=="pwm":
+            result = regulate("pwm",lambda d,t:self.pwm_sample(task,d,t),task["target_mv"])
+            return dict(result, conversion="nominal_adc", frequency_hz=10000,
+                        independent_endpoint="unknown", sustained=False)
         receipt = self.exchange(task)
         try:
             mv = [int(receipt[f"v{i}"]) for i in range(5)]

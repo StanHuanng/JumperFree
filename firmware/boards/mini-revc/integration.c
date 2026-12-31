@@ -22,9 +22,16 @@ static unsigned total,checks;
 static int dma;
 static int bias;
 static bool driving, bad_release;
+static unsigned duty;
+static bool led_busy;
+static int address_result=1;
+bool hw_pwm_ready(void) { return !led_busy && !duty; }
+bool hw_pwm(unsigned v) { if (!hw_pwm_ready()) return false; duty=v; return true; }
+int hw_address(unsigned address) { assert(address>=8 && address<=119); return address_result; }
+void hw_drive_off(void) { bias=0; duty=0; }
 void hw_bias(int direction) { bias=direction; }
 void hw_drive_guard(bool enable) { driving=enable; }
-bool hw_sources_off(void) { return !bias && !bad_release; }
+bool hw_sources_off(void) { return !bias && !duty && !bad_release; }
 static uint8_t pixels[48][3];
 
 uint32_t hw_now(void) { return ms; }
@@ -32,7 +39,7 @@ uint32_t hw_trip(void) { return trip; }
 void hw_clear(void) { trip=0; }
 void hw_off(void) { active=boost=false; load=0; memset(points,0,sizeof points); }
 bool hw_off_confirmed(void) { return !active && !boost && !load; }
-void hw_abort(uint32_t cause) { bias=0; trip|=cause; hw_off(); }
+void hw_abort(uint32_t cause) { hw_drive_off(); trip|=cause; hw_off(); }
 void hw_lease(uint32_t at,uint32_t length) { (void)at; (void)length; }
 bool hw_matrix(void) { active=!trip; return active; }
 bool hw_switch(unsigned k,unsigned x,unsigned y,bool on)
@@ -63,6 +70,10 @@ bool hw_burst(RcCapture *buf,bool logic,unsigned ticks)
 {
     assert(ticks>0 && !dma);
     if (logic) memset(buf,255,sizeof *buf);
+    else if (duty) {
+        for (unsigned i=0;i<256;++i)
+            buf->pairs[i]=((i*1000u<256u*duty ? 3320u : 2290u)<<16) | 2290u;
+    }
     else for (unsigned i=0;i<256;++i) buf->pairs[i]=0x032a032au;
     dma=1;
     return true;
@@ -146,6 +157,34 @@ static void diagnostic_tests(void)
     ask("JF2 DIAG BIAS 1 4660 0 1\n","pending");
     step(5); bad_release=true; step(4); bad_release=false;
     assert(!active && !bias && !c.diag.released);
+    init();
+    ask("JF2 DIAG I2C 1 4660 0 0 0 60\n","BUSY");
+    ask("JF2 DIAG I2C 1 4660 0 0 1 0\n","BAD_ARG");
+    ask("JF2 DIAG PWM 1 4660 0 0 49\n","BAD_ARG");
+    led_busy=true;
+    ask("JF2 DIAG PWM 1 4660 0 0 500\n","BUSY");
+    led_busy=false;
+    assert(!active);
+    address_result=0;
+    ask("JF2 DIAG I2C 1 4660 0 0 1 60\n","pending");
+    step(5); ask("JF2 DIAG GET 1\n","nack released=1");
+    address_result=1;
+    ask("JF2 DIAG I2C 2 4660 0 0 1 60\n","pending");
+    step(5); ask("JF2 DIAG GET 2\n","ack released=1");
+    ask("JF2 DIAG PWM 3 4660 0 0 500\n","pending");
+    step(3); assert(duty==500 && dma);
+    ask("JF2 DIAG CANCEL 3\n","cancelled released=1");
+    assert(!duty && !dma);
+    ask("JF2 DIAG PWM 4 4660 0 1 500\n","pending");
+    step(5); ask("JF2 DIAG GET 4\n","ok released=1");
+    assert(!duty && !dma && c.diag.minimum==2290 && c.diag.maximum==3320);
+    ask("JF2 DIAG PWM 5 4660 0 1 500\n","pending");
+    step(3); dma=0; step(4); assert(!active && !duty && !driving);
+    init();
+    address_result=-1;
+    ask("JF2 DIAG I2C 1 4660 0 0 1 60\n","pending");
+    step(5); assert(!active && !driving);
+    address_result=1;
     trip=0;
 }
 static void tests(void)

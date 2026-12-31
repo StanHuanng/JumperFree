@@ -200,7 +200,7 @@ static void info(Jf2Device *d)
                d->hw.survey ? ",scan" : "",JF2_X_SHARED ? ",snap" : "",JF2_CHIPS,d->boot,d->epoch,
                mode_name(d->mode),reset_name(d->reset_cause));
 #ifdef JF2_MINI_REVC
-    if (d->hw.request) jf2_append(d," ext=power,meas,scan,pair,capture,mon,bootled,bias");
+    if (d->hw.request) jf2_append(d," ext=power,meas,scan,pair,capture,mon,bootled,bias,i2c,pwm");
 #endif
 }
 

@@ -29,3 +29,7 @@ void hw_cancel(void);
 void hw_bias(int direction);
 bool hw_sources_off(void);
 void hw_drive_guard(bool enable);
+bool hw_pwm_ready(void);
+bool hw_pwm(unsigned permille);
+void hw_drive_off(void);
+int hw_address(unsigned address);

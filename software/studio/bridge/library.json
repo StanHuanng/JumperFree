@@ -61,6 +61,7 @@
   {
     "name": "四针 OLED 显示屏",
     "kind": "oled",
+    "probe": {"address_only": [60, 61]},
     "interface": "I²C",
     "supply": "",
     "pins": [

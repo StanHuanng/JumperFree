@@ -96,7 +96,9 @@ TOOL_DESCRIPTIONS = {
     "run_diagnostic": (
         "Only for an explicitly requested, interruptible signal test. Request a one-shot Studio "
         "review of all pins. Wait for local approval, then repeat the identical arguments and ID. "
-        "Bias briefly applies weak pulls. Never retry with another ID or assume device identity."),
+        "Bias briefly applies weak pulls. I2C requires a trusted card_id and one known address, "
+        "nodes in SCL,SDA order. Never scan. PWM targets a short 10 kHz waveform mean in mV. "
+        "Never retry with another ID or assume device identity."),
     "diagnose": (
         "Analyze one historical capture_id or provided record, without opening a port or Studio. "
         "For I2C supply i2c=[SCL,SDA] and optionally the expected 7-bit address. "
@@ -176,8 +178,11 @@ TOOL_SCHEMAS = {
         ("capture_signals", bursts.schema(bursts.MINI)),
         ("run_diagnostic", _schema({
             "request_id": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
-            "action": {"type":"string","enum":["bias"]},
-            "nodes": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":1},
+            "action": {"type":"string","enum":["bias","i2c","pwm"]},
+            "nodes": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2},
+            "address": {"type":"integer","minimum":8,"maximum":119},
+            "card_id": {"type":"string","maxLength":80},
+            "target_mv": {"type":"integer","minimum":200,"maximum":3100},
         }, ["request_id","action","nodes"])),
         ("diagnose", _schema({
             "symptom": {"type": "string", "minLength": 1, "maxLength": 160},

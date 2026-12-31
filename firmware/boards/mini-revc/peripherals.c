@@ -5,6 +5,7 @@
 static bool logic_mode;
 static uint8_t pixels[48][3], slots[4+48*24+180];
 static bool dirty=true, sending;
+static volatile bool pwm;
 static uint32_t sent;
 
 void hw_bias(int direction)
@@ -18,7 +19,7 @@ void hw_bias(int direction)
 
 bool hw_sources_off(void)
 {
-    return ((GPIOB->CRL>>12)&15u)==4 && (GPIOB->CRL>>24)==0x44 &&
+    return !pwm && ((GPIOB->CRL>>12)&15u)==4 && (GPIOB->CRL>>24)==0x44 &&
            (GPIOB->CRH&15u)==4;
 }
 
@@ -34,6 +35,7 @@ void hw_led(unsigned pixel,uint8_t r,uint8_t g,uint8_t b)
 
 void led_poll(void)
 {
+    if (pwm) return;
     if (sending) {
         if ((DMA1->ISR&DMA_ISR_TEIF7) || hw_now()-sent>=8) hw_abort(HW_DMA);
         else if (!(DMA1->ISR&DMA_ISR_TCIF7)) return;
@@ -62,6 +64,81 @@ void led_poll(void)
     TIM4->CR1=TIM_CR1_ARPE|TIM_CR1_CEN;
     sent=hw_now();
     sending=true;
+}
+
+bool hw_pwm_ready(void) { return !sending && !dirty && !pwm; }
+
+bool hw_pwm(unsigned duty)
+{
+    if (!hw_pwm_ready() || duty<50 || duty>950) return false;
+    __disable_irq();
+    if (hw_trip()) { __enable_irq(); return false; }
+    pwm=true;
+    TIM4->CR1=0; TIM4->DIER=0; TIM4->CCER=0;
+    TIM4->PSC=0; TIM4->ARR=6399; /* 64 MHz / 6400, both pulses >= 5 us. */
+    TIM4->CCR3=(6400u*duty+500u)/1000u;
+    TIM4->CCMR2=6u<<TIM_CCMR2_OC3M_Pos;
+    TIM4->EGR=TIM_EGR_UG; TIM4->CCER=TIM_CCER_CC3E;
+    GPIOB->CRH=(GPIOB->CRH & ~15u) | 10u;
+    TIM4->CR1=TIM_CR1_CEN;
+    __enable_irq();
+    return !hw_trip();
+}
+
+void hw_drive_off(void)
+{
+    if (pwm) {
+        GPIOB->CRH=(GPIOB->CRH & ~15u) | 4u;
+        TIM4->CCER=0; TIM4->CR1=0;
+        pwm=false;
+    }
+    /* Deassert open-drain drivers first. Never enable an internal pull-up. */
+    GPIOB->CRL=(GPIOB->CRL & 0x00ff0fffu) | 0x44004000u;
+}
+
+static bool clock_high(void)
+{
+    GPIOB->BSRR=BIT(6);
+    uint32_t start=DWT->CYCCNT;
+    while (!(GPIOB->IDR & BIT(6)))
+        if (hw_trip() || DWT->CYCCNT-start>=640u) return false;
+    return !hw_trip();
+}
+
+/* Single address-only write. A lost arbitration must not generate STOP. */
+int hw_address(unsigned address)
+{
+    const unsigned lines=BIT(6)|BIT(7);
+    for (unsigned i=0;i<12;++i) {
+        if ((GPIOB->IDR & lines)!=lines || hw_trip()) return -1;
+        delay_us(1);
+    }
+    __disable_irq();
+    if (hw_trip() || (GPIOB->IDR & lines)!=lines) { __enable_irq(); return -1; }
+    GPIOB->BSRR=lines;
+    GPIOB->CRL=(GPIOB->CRL & 0xffffffu) | 0x66000000u;
+    __enable_irq();
+    GPIOB->BSRR=BIT(23); delay_us(6);
+    if ((GPIOB->IDR & lines)!=BIT(6)) return -1;
+    int ack=0;
+    for (unsigned i=0;i<9;++i) {
+        bool high=i==8 || ((address<<1)&(128u>>i));
+        GPIOB->BSRR=BIT(22); delay_us(3);
+        if (hw_trip() || (GPIOB->IDR & BIT(6))) return -1;
+        GPIOB->BSRR=high ? BIT(7) : BIT(23); delay_us(4);
+        if (!clock_high()) return -1;
+        delay_us(5);
+        if (hw_trip() || !(GPIOB->IDR & BIT(6))) return -1;
+        bool sda=(GPIOB->IDR & BIT(7))!=0;
+        if (i<8 && sda!=high) return -1;
+        if (i==8) ack=!sda;
+    }
+    GPIOB->BSRR=BIT(22); delay_us(3);
+    GPIOB->BSRR=BIT(23); delay_us(4);
+    if (!clock_high()) return -1;
+    delay_us(5);
+    GPIOB->BSRR=BIT(7); delay_us(6);
+    return !hw_trip() && (GPIOB->IDR & lines)==lines ? ack : -1;
 }
 
 static bool calibrate(ADC_TypeDef *a)

@@ -49,6 +49,13 @@ def save_card(name, interface, pins, notes="", supply=""):
     return dict(ok=True, card=card)
 
 
+def probe_cards():
+    # A draft or an Agent-supplied address can never add an allowed transaction.
+    return [dict(card,card_id="example_"+card["kind"])
+            for card in read(Path(__file__).with_name("library.json"), [])
+            if "probe" in card]
+
+
 def cards():
     personal, drafts = {}, []
     for path in sorted((FOLDER/"cards").glob("*.json"), reverse=True):

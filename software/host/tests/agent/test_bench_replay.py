@@ -53,12 +53,50 @@ class BenchReplay(unittest.TestCase):
         words = [int(c, 16) >> shift for c in packed for shift in (0, 2)]
         return [[w & 1 for w in words], [(w >> 1) & 1 for w in words]]
 
+    def test_pwm_and_cooperative_dac_feedback(self):
+        from jumperfree.service.feedback import regulate
+        def record(setting, mv, index):
+            return dict(id=index, setting=setting, mv=mv, released=True, valid=True, power_ok=True)
+        feedback = self.rows("feedback.csv")
+        errors = []
+        for target in sorted({int(r["target_mV"]) for r in feedback}):
+            steps = iter(r for r in feedback if int(r["target_mV"])==target)
+            def pwm(duty, deadline):
+                r = next(steps)
+                self.assertEqual(duty, round(float(r["percent"])*10))
+                return record(duty, float(r["mean_mV"]), r["iteration"])
+            result = regulate("pwm", pwm, target)
+            self.assertTrue(result["converged"])
+            self.assertEqual(result["adjustments"], 1)
+            errors.append(abs(result["readings"][-1]["delta_mv"]))
+        self.assertEqual(len(errors),5)
+        self.assertAlmostEqual(max(errors),2.09)
+        host = [json.loads(line) for line in
+                (self.base/"perf/run/active-205108.jsonl").read_text().splitlines()]
+        levels = sorted({int(r["code"]) for r in self.rows("dc.csv")})
+        self.assertEqual(len(levels),9)
+        errors = []
+        for row in self.rows("servo.csv"):
+            target = int(row["set_mV"])
+            transactions = iter(r for r in host if r[0]=="servo"+str(target))
+            def dac(index, deadline):
+                sent, read = next(transactions), next(transactions)
+                self.assertEqual(sent[2],levels[index])
+                self.assertEqual(read[1],"read")
+                return record(index,read[4]/10,sent[2])
+            result = regulate("dac", dac, target)
+            self.assertTrue(result["converged"])
+            self.assertEqual(len(result["readings"]),int(row["iterations"]))
+            errors.append(abs(result["readings"][-1]["delta_mv"]))
+        self.assertEqual(len(errors),5)
+        self.assertEqual(max(errors),16)
+
     def test_bias_candidates(self):
         from jumperfree.agent.active import bias_candidates
         groups = {}
         for row in self.rows("bias.csv"):
             idle = int(row["idle_mV"])
-            groups[row["clip"]] = bias_candidates(idle, int(row["down_mV"]), int(row["up_mV"]), idle)
+            groups[row["clip"]] = bias_candidates(idle, int(row["down_mV"]), int(row["up_mV"]))
         self.assertEqual({n for n,c in groups.items() if "pull_up" in c}, {"B21","B22"})
         self.assertEqual(sum(c == ["high_impedance"] for c in groups.values()), 10)
 

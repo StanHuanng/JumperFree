@@ -40,6 +40,8 @@ class StudioSession(AgentSession):
         super().__init__(*args,**kwargs)
         self.views = presentation.Views()
         self.parts = part_input.Parts(self.views)
+        self.active.cards = {c["card_id"]: tuple(c["probe"]["address_only"])
+                             for c in storage.probe_cards()}
         self.views.placements = lambda: self.parts.hints()[0]
 
     def close(self):
