@@ -294,6 +294,36 @@ class Tests(unittest.TestCase):
         self.assertFalse(r["studio_updated"])
         self.assertEqual(calls,[1])
 
+    def test_diagnose_exact_history_without_view_or_port(self):
+        import host
+        import zlib
+        raw = struct.pack("<512H", *([1, 0]*256))
+        record = dict(mode="logic", nodes=["A1", "B2", "A3"], sample_hz=3200000,
+                      requested_hz=3200000, ticks=20, frames=1, samples=512, evidence=dict(boot="a"),
+                      vdda_mv=3300, crc32=zlib.crc32(raw), data_base64=base64.b64encode(raw).decode())
+        with patch.object(storage, "FOLDER", self.root), patch.object(hardware, "ports") as ports, \
+                host.StudioSession(lambda: self.fail("opened port"), board="mini-revc") as session:
+            capture_id = storage.save_trace(record)
+            legacy = storage.save_trace(dict(mode="logic", nodes=["A1", "B2", "B3"],
+                                              sample_hz=100000, data_base64=base64.b64encode(bytes(1024)).decode()))
+            with patch.object(session.views, "observe") as ui:
+                def diagnose(key):
+                    return host._public_call("diagnose", lambda s, **kw: s.diagnose(**kw), session,
+                                             symptom="flat line", target="A1", capture_id=key)
+                out = diagnose(capture_id)
+                self.assertEqual(out["observations"]["channels"][0]["edges"], 511)
+                self.assertEqual(out["evidence"]["boot"], "a")
+                self.assertEqual(out["evidence_refs"], [capture_id])
+                self.assertIsNone(diagnose(legacy)["evidence"]["boot"])
+                self.assertEqual(diagnose("../other")["next_step"], "capture_unavailable")
+                path = self.root/"scope"/(capture_id+".json")
+                trace = json.loads(path.read_text(encoding="utf-8"))
+                trace["burst"]["crc32"] ^= 1
+                storage.save(path, trace)
+                self.assertFalse(diagnose(capture_id)["ok"])
+                ui.assert_not_called()
+                ports.assert_not_called()
+
     def test_display_exact_capture(self):
         sent=[]
         v=presentation.Views(sent.append)

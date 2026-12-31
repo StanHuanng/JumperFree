@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..host import bursts
 from .session import MAX_GUIDE_PINS, MAX_SIGNAL_EDITS, AgentSession
 
 INSTRUCTIONS = """\
@@ -27,7 +28,9 @@ Fast wiring workflow:
 Call describe_board for the real Clip names. If planning rejects an intent
 before writing, use the reported error to replan within scope. Stop physical
 changes on unresolved writes or SESSION_LOST.
-Use exercise_signal_net for an authorized brief interruption of an existing
+Use diagnose first with an exact capture_id or historical record. Never infer a
+fault from missing edges or invent an extra probe. On legacy boards only,
+use exercise_signal_net for an authorized brief interruption of an existing
 ordinary signal. It measures before and during the break and restores the original
 route in one call. Use target-board readback for functional evidence.
 Whenever asking a user to inspect, plug or move a physical pin, first light that
@@ -37,7 +40,7 @@ SESSION_LOST stops the Host. Report a stop only when stop_confirmed is true.
 Mini wiring requires a local placement review independent of chat. No UI support
 means no permission. Never authorize a request on the user's behalf. Only probe
 reviewed pins in the allowed modes. Mini disables active signal interruption.
-Mini Rev C uses the matrix exclusively for signals. Never route VCC or GND through
+Mini uses the matrix exclusively for signals. Never route VCC or GND through
 its signal matrix. On legacy boards supporting parallel supply routing, pass
 current_ma for supply and return nets. Signal nets need no current_ma.
 measure_voltage reads the voltage on one clip (it never changes the netlist). Use it
@@ -77,7 +80,8 @@ TOOL_DESCRIPTIONS = {
         "shown by guide=true or guide_leds. Mini requires the matching local review. "
         "Errors: PLAN_UNKNOWN, PLAN_STALE (state changed, plan again), PLAN_NOT_GUIDED."),
     "exercise_signal_net": (
-        "Temporarily open an ordinary signal created by plan_circuit, measure one member "
+        "Disabled on Mini. On supported legacy profiles only, temporarily open an ordinary "
+        "signal created by plan_circuit, measure one member "
         "Clip before and during the break, then restore its exact route. The user must "
         "authorize interrupting the signal. Report the voltage and restoration result."),
     "all_open": (
@@ -88,13 +92,14 @@ TOOL_DESCRIPTIONS = {
         "Uses the clip's own net path, or for a clip in no net a free BUS for the reading only; "
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
-    "capture_signals": (
-        "Mini Rev C supports one immediate burst, two analog clips at 64000..320000 Hz "
-        "or three logic clips at 100000..3200000 Hz, one frame. "
-        "Mini rev B lab6.2 through lab6.4. Two clips: dual ADC on empty matrix, Hz per channel "
-        "25000/50000/100000/125000/128000/500000/680851. Above 128000 frames have gaps "
-        "and statistics cover the last frame only. Three distinct clips: logic snapshot "
-        "100000..6400000 Hz triggered by first rising edge, one frame. Raw adds base64. recovered_frames lists CRC-verified parity repairs. ADC may reacquire twice after invalid transfers, reported in rejected_attempts."),
+    "capture_signals": bursts.describe(bursts.MINI) + ". Raw adds base64. Returns capture_id.",
+    "diagnose": (
+        "Analyze one historical capture_id or provided record, without opening a port or Studio. "
+        "For I2C supply i2c=[SCL,SDA] and optionally the expected 7-bit address. "
+        "A record is one window with mode, nodes, channels (bits or mV), hz, optional configured_hz, "
+        "write_fps, load, time, power_mv and independent endpoint {counter,window,count,reference,tolerance}. "
+        "Never substitute history for current evidence. Only when explicitly requested, capture can "
+        "use already approved probes in an existing Mini session. Never add a third probe yourself."),
     "scan_voltages": (
         "Read a list of clips (or all clips) in one call without changing the netlist. "
         "Use quick=true for preliminary placement reconnaissance. The result states "
@@ -164,14 +169,31 @@ TOOL_SCHEMAS = {
             "nodes": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
             "quick": {"type": "boolean", "description": "Allow a firmware-accelerated coarse survey."},
         }, [])),
-        ("capture_signals", _schema({
-            "nodes": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "string"}},
-            "rate": {"type": "integer", "minimum": 25000, "maximum": 6400000},
-            "frames": {"type": "integer", "minimum": 1, "maximum": 32},
-            "raw": {"type": "boolean"},
-        }, ["nodes", "rate"])),
+        ("capture_signals", bursts.schema(bursts.MINI)),
+        ("diagnose", _schema({
+            "symptom": {"type": "string", "minLength": 1, "maxLength": 160},
+            "target": {"type": "string", "minLength": 1, "maxLength": 160},
+            "capture_id": {"type": "string", "maxLength": 80},
+            "record": {"type": "object", "description": "One historical record, never a path."},
+            "i2c": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                    "items": {"type": "string"}, "description": "SCL then SDA in this window."},
+            "address": {"type": "integer", "minimum": 0, "maximum": 127},
+            "capture": _schema({
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                "mode": {"type": "string", "enum": ["analog", "logic"]},
+                **{k: v for k, v in bursts.schema(bursts.MINI)["properties"].items()
+                   if k in ("nodes", "rate")},
+            }, ["request_id", "mode", "nodes", "rate"]),
+        }, ["symptom", "target"])),
     )
 }
+
+
+def diagnose(session: AgentSession, symptom: str, target: str, **kwargs) -> dict[str, Any]:
+    if any(v is None for v in kwargs.values()):
+        return dict(ok=False, verified=False, operation="diagnose", actions_taken=[], end_state="unknown",
+                    error=dict(code="BAD_ARG", message="Omit unused diagnostic arguments."))
+    return session.diagnose(symptom, target, **kwargs)
 
 
 def capture_signals(session: AgentSession, nodes: list[str], rate: int, frames: int = 1,

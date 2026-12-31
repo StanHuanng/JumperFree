@@ -144,6 +144,58 @@ class Safety(unittest.TestCase):
         self.assertEqual(sum(r.get("historical",False) for r in results),3)
         self.assertEqual(self.pipe.count("TXN COMMIT"),1)
 
+    def test_diagnose_only_authorized_window_once(self):
+        nodes = ["A1", "B2", "B3"]
+        self.assertEqual(self.s.capture_signals(nodes, 1000000)["error"]["code"], "NEEDS_CONFIRMATION")
+        self.ok(self.review(modes=["logic"]))
+        req = dict(nodes=nodes, mode="logic", rate=1000000, request_id="once")
+        def call(**changes):
+            return self.s.diagnose("no reply", "display", i2c=nodes[:2], capture=dict(req, **changes))
+        frames = len(self.pipe.frames)
+        denied = self.ok(call(nodes=["A1", "B2", "A4"]))
+        self.assertEqual(denied["next_step"], "need_existing_probe_approval")
+        self.assertEqual(len(self.pipe.frames), frames)
+        result = self.ok(call())
+        self.assertEqual(result["actions_taken"], ["passive_capture"])
+        self.assertEqual(result["quality"]["samples"], 512)
+        self.assertEqual(result["evidence"]["boot"], self.s._client.boot)
+        self.assertEqual(self.pipe.count("CAP"), 1)
+        self.assertEqual(self.pipe.count("READ"), 4)
+        frames = len(self.pipe.frames)
+        self.assertTrue(self.ok(call())["replayed"])
+        self.assertFalse(call(rate=2000000)["ok"])
+        prior = self.ok(self.s.diagnose("no reply", "display", i2c=nodes[:2],
+                                        capture_id=result["capture_id"]))
+        self.assertEqual(result["observations"], prior["observations"])
+        self.assertTrue(prior["quality"]["wire_crc_checked"])
+        # A different boot is known locally. Reading old data must not reconnect or probe.
+        boot = self.s._client.boot
+        try:
+            self.s._client.boot = "another"
+            stale = self.ok(self.s.diagnose("no reply", "display", i2c=nodes[:2],
+                                             capture_id=result["capture_id"]))
+            self.assertIn("boot", stale["quality"]["invalidated_by"])
+            self.assertEqual(stale["next_step"], "need_matching_record")
+        finally:
+            self.s._client.boot = boot
+        self.assertEqual(len(self.pipe.frames), frames)
+
+    def test_diagnose_crc_error_keeps_stop_receipt(self):
+        nodes = ["A1", "B2"]
+        self.s.capture_signals(nodes, 128000)
+        self.ok(self.review(modes=["analog"]))
+        self.pipe.alter = lambda cmd, data: data.replace(b"data=", b"data=00") if cmd == "READ 1" else data
+        req = dict(nodes=nodes, mode="analog", rate=128000, request_id="broken")
+        result = self.s.diagnose("flat", "line", capture=req)
+        self.assertFalse(result["ok"])
+        self.assertIn("stop_confirmed", result)
+        self.assertEqual(self.pipe.count("READ"), 2)
+        frames = len(self.pipe.frames)
+        retry = self.s.diagnose("flat", "line", capture=req)
+        self.assertTrue(retry["replayed"])
+        self.assertEqual(len(self.pipe.frames), frames)
+        self.assertEqual(self.pipe.count("CAP"), 1)
+
     def test_unauthorized_probes_never_sent(self):
         for r in (self.s.measure("A1"),self.s.scan_voltages(["B2"]),
                   self.s.capture_signals(["A1","B5"],128000)):

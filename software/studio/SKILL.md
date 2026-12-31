@@ -5,6 +5,8 @@ description: Control the JumperFree Studio Mini from the jumperfree_mini MCP ser
 
 Use only the registered JumperFree Mini server (jumperfree_mini). In conversation always call this device JumperFree Mini or Mini. Omit engineering identifiers and firmware details. Studio can remain closed. Never use a second serial session.
 
+- For a fault, use diagnose with symptom, target and an exact capture_id or one historical record. For I²C include i2c in SCL, SDA order. State the evidence window and missing facts. A flat trace cannot prove an open circuit. ACK alone cannot verify a display. Never infer damage from NACK. An unavailable recording does not authorize a new capture or a wiring change.
+
 - For first light, confirm the board is empty. Call describe_board for the local layout. Use observe_mini for a passive check. On a fault, stop and report the error. Never clear faults, flash firmware, enable power or connect supply or ground through the matrix.
 - Call guide_pins with two entries, {"label":"A3","node":"A3"} then {"label":"B5","node":"B5"}. With USB away from the user, A is far, B is near. Report the returned colors and columns 3 and 5 from the left. Wait for visual confirmation. Use all_open to end this empty-board test when requested.
 - For parts, check list_module_cards and get_state. Reuse matching personal cards. If needed, call request_input(template="parts", items=[...]) once for the missing items. Supply a model or candidate_ids. Ask for placement only for inserted parts. Never fill or submit the user's sheet yourself.

@@ -59,6 +59,20 @@ class StudioSession(AgentSession):
         report["capacity"]["note"] = "Signal nets only."
         return report
 
+    def _read_capture(self, capture_id):
+        from jumperfree.host.revc import capture_record
+        local = super()._read_capture(capture_id)
+        if local is not None:
+            return local
+        try:
+            trace = storage.trace(capture_id)
+        except (ValueError, OSError):
+            return None
+        if "burst" in trace:
+            return capture_record(trace["burst"])
+        # Older Studio history has display samples only. Do not imply a verified wire payload.
+        return {k: trace.get(k) for k in ("mode", "nodes", "channels", "hz", "time")}
+
     def capture_signals(self, nodes, rate, frames=1, raw=False):
         if type(raw) is not bool:
             return self._error("capture_signals",HostError("BAD_ARG","raw must be a boolean"))
@@ -160,6 +174,7 @@ Measurement-only reviews authorize the shown modes, then repeat the requested me
 For a change to placement, direction, power or pin modes call layout_changed before any move.
 Do not direct a move until release is confirmed. all_open ends the session. No auto-rearm. Stop on a fault, an
 unresolved write or SESSION_LOST. Device acknowledgement cannot verify a physical connection.
+Use diagnose with the exact capture_id first. Never substitute an older capture or add extra probes.
 For a visual request use show_board, or show_waveform with the exact capture_id. No USB is
 needed to show an existing capture. Use list_captures for history. Reuse view_id in update_view
 and close_view. Display tools never change wiring or LEDs. Opening a board view after guide_pins
@@ -193,11 +208,7 @@ Always report layout_changed before moving an in-use part. Never automate the us
         "Plan a group of ordinary signal net edits together. Each edit names a net, its action, "
         "and exact Clip names for create or modify. No supply or return nets.")
     mcp.TOOL_SCHEMAS["capture_signals"]["description"] = (
-        "Mini supports one burst on distinct clips. Two analog 64000..320000 Hz or three logic "
-        "100000..3200000 Hz. Successful captures also go to local Studio history.")
-    capture=mcp.TOOL_SCHEMAS["capture_signals"]["inputSchema"]["properties"]
-    capture["frames"]["maximum"]=1
-    capture["rate"].update(minimum=64000,maximum=3200000)
+        mcp.tools.TOOL_DESCRIPTIONS["capture_signals"] + " Saved to Studio history when available.")
     fields = {key:{"type":"string"} for key in ["name","interface","supply","notes"]}
     fields["pins"] = dict(type="array",items=dict(type="string"))
     for name, fn, desc, props, required in [
@@ -237,6 +248,10 @@ def _display(tool, session, **kwargs):
 
 
 def _public_call(tool, handler, session, **kwargs):
+    if tool == "diagnose":
+        if "capture" in kwargs and hasattr(session,"parts") and session.parts.busy():
+            return part_input.failure("BUSY","Finish the parts sheet first.")
+        return public_payload(handler(session, **kwargs))
     if tool in part_input.TOOLS:
         return public_payload(handler(session,**kwargs))
     if (tool in ("show_board","show_waveform","update_view","close_view","guide_leds",

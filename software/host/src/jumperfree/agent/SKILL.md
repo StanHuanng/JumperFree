@@ -80,7 +80,15 @@ Use `scan_voltages(quick=true)` for a preliminary survey of all clips, or includ
 unpowered module or its polarity. Light any candidate pins before
 asking the user to verify their physical placement.
 
-## Automatic signal tests
+## Diagnose from a record
+
+Use `diagnose` with the symptom, target and exact `capture_id` or one supplied
+`record`. For I²C give `i2c` in SCL, SDA order. Report the evidence window,
+limitations and missing inputs. A flat trace is inconclusive. ACK covers one
+address exchange. Never choose a spare Clip, change a route or retry a write
+to complete a diagnosis. Mini disables active interruption.
+
+## Legacy signal tests
 
 Use `exercise_signal_net(name, node)` when the user authorized a brief interruption
 of a signal already created through `plan_circuit`. It measures one member Clip while

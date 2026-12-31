@@ -5,6 +5,7 @@ import time
 import zlib
 
 from .errors import HostError
+from . import bursts
 from .jf2_session import Jf2Session
 
 
@@ -21,50 +22,98 @@ def observe(session: Jf2Session, info: dict[str, str]) -> dict[str, str]:
     return sample
 
 
-def capture(session: Jf2Session, clips: list[int], rate: int, raw: bool, *, boundary=lambda: None) -> dict:
-    logic = len(clips) == 3
-    low, high = (100000, 3200000) if logic else (64000, 320000)
-    if not low <= rate <= high:
-        raise HostError("BAD_ARG", f"Rev C burst requires {low}..{high} samples/s")
-    ticks = (64000000 + rate - 1) // rate
-    boundary()
-    start = session.request(("CAP", str(rate), *map(str, clips)))
-    if start.kv.get("ticks") != str(ticks) or start.kv.get("pending") != "1":
-        raise HostError("CAPTURE_INVALID", "capture was not accepted")
-    # Allow probe settling, the longest burst and foreground polling latency.
-    time.sleep(0.06)
+CLOCK = 64_000_000
+
+
+def _validate(data, logic, ref, checksum):
+    if (type(ref) is not int or not 3100 < ref < 3500 or len(data) != 1024
+            or type(checksum) is not int or zlib.crc32(data) != checksum):
+        raise ValueError("reference, length or CRC mismatch")
+    words = struct.unpack("<512H", data)
+    if max(words) > (7 if logic else 4095):
+        raise ValueError("sample out of range")
+    return words
+
+
+def channels(words, logic, ref):
+    if logic:
+        return [[(w >> i) & 1 for w in words] for i in range(3)]
+    return [[(v / 4095 - 0.5592) * ref / 0.2516 for v in words[i::2]] for i in range(2)]
+
+
+def decode_pages(pages, count, rate, raw=True):
+    """Decode one complete exchange. Each tuple includes the echoed READ index."""
+    spec = bursts.check(bursts.MINI, count, rate)
+    logic = count == 3
+    ticks = (CLOCK + rate - 1) // rate
     data = bytearray()
     expected = None
     try:
-        for page in range(4):
-            boundary()
-            reply = session.request(("READ", str(page))).kv
+        for page, (echo, reply) in enumerate(pages):
+            if page >= 4 or echo != (str(page),) or len(reply["crc"]) != 8:
+                raise ValueError("page index or CRC field mismatch")
             header = (reply["type"], int(reply["ticks"]), int(reply["vdda"]), int(reply["crc"], 16))
             if expected is None:
                 expected = header
             if expected != header or len(reply["data"]) != 512:
                 raise ValueError("page mismatch")
             data.extend(bytes.fromhex(reply["data"]))
+        if len(data) != 1024:
+            raise ValueError("expected four complete pages")
         mode, period, ref, checksum = expected
-        if (mode != ("logic" if logic else "adc") or period != ticks or not 3100 < ref < 3500
-                or len(data) != 1024 or zlib.crc32(data) != checksum):
-            raise ValueError("metadata or CRC mismatch")
-        words = struct.unpack("<512H", data)
-        if max(words) > (7 if logic else 4095):
-            raise ValueError("sample out of range")
+        if mode != ("logic" if logic else "adc") or period != ticks:
+            raise ValueError("mode or timebase mismatch")
+        words = _validate(data, logic, ref, checksum)
     except (KeyError, ValueError, TypeError) as exc:
         raise HostError("CAPTURE_INVALID", str(exc)) from exc
-    out = dict(mode="logic" if logic else "analog", samples=512 if logic else 256,
-               frames=1, sample_hz=64000000 / ticks, vdda_mv=ref, trigger="immediate", burst=True)
+    out = dict(mode="logic" if logic else "analog", samples=spec.samples,
+               frames=1, sample_hz=CLOCK / ticks, vdda_mv=ref, trigger="immediate", burst=True,
+               ticks=ticks, requested_hz=rate, crc32=checksum)
     if logic:
         out["edges"] = [sum(((a ^ b) >> i) & 1 for a, b in zip(words, words[1:])) for i in range(3)]
     else:
-        out["channels"] = []
-        for i in range(2):
-            mv = [(v / 4095 - 0.5592) * ref / 0.2516 for v in words[i::2]]
-            out["channels"].append(dict(min_mv=round(min(mv)), max_mv=round(max(mv)),
-                                        mean_mv=round(sum(mv) / len(mv))))
+        out["channels"] = [dict(min_mv=round(min(mv)), max_mv=round(max(mv)),
+                                mean_mv=round(sum(mv) / len(mv))) for mv in channels(words, logic, ref)]
     if raw:
         out["format"] = "u16le-logic-bits012" if logic else "u16le-interleaved-adc12"
         out["data_base64"] = base64.b64encode(data).decode("ascii")
     return out
+
+
+def capture_record(result):
+    """Recheck archived JF2 payloads. Do not infer validity from Studio display values."""
+    n = len(result["nodes"])
+    spec = bursts.check(bursts.MINI, n, result["requested_hz"], result["frames"])
+    ticks = (CLOCK - 1) // result["requested_hz"] + 1
+    logic = n == 3
+    if (result["ticks"] != ticks or result["sample_hz"] != CLOCK / ticks
+            or result["mode"] != ("logic" if logic else "analog")
+            or result["samples"] != spec.samples or len(set(result["nodes"])) != n):
+        raise ValueError("inconsistent capture metadata")
+    ref = result["vdda_mv"]
+    data = base64.b64decode(result["data_base64"], validate=True)
+    words = _validate(data, logic, ref, result["crc32"])
+    return dict(result["evidence"], mode=result["mode"], nodes=list(result["nodes"]),
+                hz=CLOCK / ticks, channels=channels(words, logic, ref),
+                conversion="logic" if logic else "nominal_adc", vdda_mv=ref,
+                ticks=ticks, crc32=result["crc32"])
+
+
+def capture(session: Jf2Session, clips: list[int], rate: int, raw: bool, *, boundary=lambda: None) -> dict:
+    bursts.check(bursts.MINI, len(clips), rate)
+    if len(set(clips)) != len(clips):
+        raise HostError("BAD_ARG", "Choose distinct Clips.")
+    ticks = (CLOCK + rate - 1) // rate
+    boundary()
+    start = session.request(("CAP", str(rate), *map(str, clips)))
+    if start.kv.get("ticks") != str(ticks) or start.kv.get("pending") != "1":
+        raise HostError("CAPTURE_INVALID", "capture was not accepted")
+    time.sleep(0.06)
+
+    def pages():
+        for page in range(4):
+            boundary()
+            reply = session.request(("READ", str(page)))
+            yield reply.args, reply.kv
+
+    return decode_pages(pages(), len(clips), rate, raw)

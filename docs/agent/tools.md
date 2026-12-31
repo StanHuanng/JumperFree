@@ -53,7 +53,9 @@ exit loses the session; there is no database.
 
 | Tool | Arguments | Device I/O | Result |
 | --- | --- | --- | --- |
-| `describe_board` | – | connect only | board name, clips (row, column), service nodes and limits, capacity, `startup_notes` |
+| `describe_board` | – | local for Mini and before discovery | board name, clips (row, column), service nodes and limits, capacity, `startup_notes` |
+| `capture_signals` | `nodes`, `rate`, optional `frames` and `raw` | reviewed Mini burst | actual sample rate, statistics and a Mini capture ID |
+| `diagnose` | `symptom`, `target`, one source, optional `i2c` and `address` | none for replay | [Evidence, verdict and next step](#diagnose) |
 | `get_state` | – | none | confirmed netlist, or `STATE_UNCONFIRMED` after a failed change |
 | `plan_net_change` | `action`, `name`, `nodes` (omit for delete), optional `current_ma` and `guide` | LED batch when `guide=true` | plan summary, `plan_id` and optional LED guide |
 | `plan_circuit` | `signal_changes`, an array of `{action, name, nodes}` edits (omit nodes for delete), optional `guide` | LED batch when `guide=true` | compiled circuit plan, `plan_id` and optional LED guide |
@@ -96,7 +98,8 @@ show this plan again before executing it. Use `plan_net_change` separately for p
 and service channels. The circuit result reports the firmware's reply. A functional
 check and any actual voltage readings need separate evidence.
 
-For a user-authorized signal interruption, call `exercise_signal_net` on a confirmed
+Mini disables active interruption. For an authorized interruption on a supported
+legacy profile, call `exercise_signal_net` on a confirmed
 ordinary net created by `plan_circuit`. The Host prepares both steps before opening
 the net and restores the original route and tags. Both transactions use live validation.
 Measurements report voltage only. A failed restore reports the failure and cannot replay
@@ -147,6 +150,55 @@ switch before it answers, so the netlist, epoch and plans stay valid. An unconne
 clip reads about 2.5 V; the result then carries a `hint`. `window_ms > 0` adds min/max
 over that time (activity on a signal line, not a waveform). Only clips can be measured
 (`NODE_NOT_MEASURABLE`); boards without the front end return `UNSUPPORTED`.
+
+## Diagnose
+
+To investigate an OLED response, pass these arguments to `diagnose`. Replace the
+ID and signal names with those from the same recorded layout. The two names in
+`i2c` identify SCL then SDA. The optional address is a 7-bit integer.
+
+```json
+{"symptom":"no reply","target":"OLED","capture_id":"<exact ID>","i2c":["A1","B2"],"address":60}
+```
+
+Choose one source. Omitting the source requests a list of missing evidence.
+
+* `capture_id` reads one saved window. Host keeps the last 20 Mini bursts in
+  session memory. Studio also keeps local history. Listing tools or replaying
+  history never opens the serial port, renews a lease or starts the UI.
+  A missing or invalid ID never selects another record.
+* `record` accepts one historical window with `mode` (`logic` or `analog`),
+  `nodes`, `hz` and parallel `channels` of bits or mV. Each array holds 2–8192 samples.
+  Optional fields include `configured_hz`, `write_fps`, `time`, `load`, `power_mv`,
+  `conversion` and `expires_at` (Unix seconds). An independent `endpoint` supplies
+  `counter`, `window`, `count`, `reference` and absolute `tolerance`. Its counts
+  stay separate from sampled edges. Supplied data never grants permission.
+* Only for a **requested new measurement**, `capture` takes `request_id`, `mode`,
+  `nodes` and `rate`. The session must already own the Mini and hold a current
+  review for every probe and mode. Retries with the same request ID return the
+  original receipt. The 128-request session limit prevents eviction and replay.
+  One immediate analog frame uses two distinct Clips at 64–320 kS/s each
+  (256 samples). Logic requires three at 0.1–3.2 MS/s (512 samples). Two-wire
+  history is valid. Never add a Clip or switch to analog to complete a request.
+
+The report separates L0 connectivity, L1 static electrical observations,
+L2 waveform or address exchange and L3 function. All conclusions refer to the
+recorded window. Missing fields stay unknown. Local captures recheck payload
+CRC and metadata where available. Earlier Studio display traces lack these
+checks. An expired record or a known device, boot, layout, session or route
+mismatch cannot establish a current result. `verified` remains false.
+
+Read `observations.rates` separately for configured frequency, active clock,
+first-to-last rising-edge rate including gaps, and supplied write frames/s.
+Only a START and nine complete, stable clock highs support an address verdict.
+An ACK cannot prove visible output. A NACK cannot identify damage. Flat or
+aliased signals require independent evidence. For an optional visual check
+use Studio's `show_waveform` with the same ID and the returned sample indices.
+
+For local regression, set `JF_BENCH_DIR` to a matching private bench export
+and run `python -m unittest tests.agent.test_bench_replay -v` in `software/host`
+with `PYTHONPATH=src`. The tests read paired logs and compare results with
+the export tables. Public tests use synthetic windows without that directory.
 
 ## MCP server
 

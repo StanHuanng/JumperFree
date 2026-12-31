@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from jumperfree.host import revc
 from settings import FOLDER, write_file
 
 
@@ -116,15 +117,18 @@ def lights(value=None):
 
 def save_trace(result):
     words = struct.unpack("<512H",base64.b64decode(result["data_base64"],validate=True))
-    if result["mode"] == "analog":
-        vdda = result["vdda_mv"]
-        channels = [[round((v/4095-0.5592)*vdda/0.2516) for v in words[i::2]] for i in range(2)]
-    else:
-        channels = [[(v>>i)&1 for v in words] for i in range(3)]
+    logic = result["mode"] == "logic"
+    channels = revc.channels(words, logic, result.get("vdda_mv"))
+    if not logic:
+        channels = [[round(x) for x in values] for values in channels]
     now = datetime.now()
     folder = FOLDER/"scope"
     record = dict(time=now.isoformat(timespec="milliseconds"), nodes=result["nodes"],
                   hz=result["sample_hz"], mode=result["mode"], channels=channels)
+    if "evidence" in result:
+        record["burst"] = {key: result[key] for key in (
+            "nodes", "mode", "frames", "sample_hz", "samples", "requested_hz", "ticks",
+            "vdda_mv", "data_base64", "crc32", "evidence")}
     path = unique_file(folder)
     save(path,record)
     for old in sorted(folder.glob("*.json"))[:-20]:

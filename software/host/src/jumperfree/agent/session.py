@@ -12,11 +12,14 @@ plan_id, its visible guide and, for Mini, an independent local review.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
+import secrets
 import sys
 import threading
-from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from ..board import BoardProfile
@@ -27,7 +30,9 @@ from ..host import DeviceClient, HostError
 from ..host.jf2_session import Jf2Session
 from ..host.mock_device import MockDevice
 from ..host.transport import Transport, SerialTransport
-from ..host.revb import RevB, RATES
+from ..host.revb import RevB
+from ..host import bursts
+from ..service import diagnostics
 from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
 from .mini import MiniSafety
@@ -94,6 +99,9 @@ class AgentSession:
         self._plans: dict[str, _Plan | _SignalPlan] = {}
         self._shown_plan: str | None = None
         self._capture = None
+        self._records = {}
+        self._diagnosis_receipts = {}
+        self._device_ref = None
         self._pair = False
         self._power_status = False
         self._ping_seq = 0
@@ -183,6 +191,8 @@ class AgentSession:
         self._control = ControlService(client, profile, label)
         self._profile, self._label = profile, label
         if self._mini:
+            uid = info.get("uid") or info.get("serial")
+            self._device_ref = hashlib.sha256(uid.encode()).hexdigest()[:16] if uid else None
             self._control.authorize_batch = self._guard.authorize_batch
             self._guard.features = set((info.get("caps","")+","+info.get("ext","")).split(","))
         self._last_up = None
@@ -364,6 +374,9 @@ class AgentSession:
                          "tell the user each pin's lit clip and color",
                          "wait once if the user must place or verify parts", "execute_plan(plan_id)"],
         }
+        if profile.wire_board in ("mini", "mini-revc"):
+            limits = bursts.MINI if profile.wire_board == "mini-revc" else bursts.LEGACY
+            result["capture"] = bursts.describe(limits)
         if profile.wire_board == "mini-revc":
             result["capacity"]["note"] = "One BUS per signal. All U307 paths are reserved."
             result["electrical"] = "Signal routing only. No supply or return nets through the matrix."
@@ -677,11 +690,95 @@ class AgentSession:
 
         return self._locked(operation, run)
 
+    def _evidence_context(self):
+        if not (self._mini and self._client and self._control):
+            return {}
+        return dict(device=self._device_ref, boot=self._client.boot, epoch=self._control.epoch,
+                    layout=self._guard.layout,
+                    session=hashlib.sha256(self._guard.serial.encode()).hexdigest()[:16])
+
+    def _read_capture(self, capture_id):
+        from ..host.revc import capture_record
+        stored = self._records.get(capture_id)
+        return capture_record(stored) if stored else None
+
+    def diagnose(self, symptom, target, *, capture_id=None, record=None, i2c=None, address=None,
+                 capture=None):
+        """One named window. Never fall through from history to a device request."""
+        with self._lock:
+            try:
+                args = dict(i2c=i2c, address=address)
+                empty = diagnostics.report(symptom, target, **args)
+                if sum(x is not None for x in (capture_id, record, capture)) > 1:
+                    raise ValueError("choose a single source")
+                if capture is not None:
+                    return self._diagnostic_capture(empty, capture, args)
+                if capture_id is not None:
+                    if not isinstance(capture_id, str) or not 1 <= len(capture_id) <= 80:
+                        raise ValueError("invalid capture ID")
+                    record = self._read_capture(capture_id)
+                    return diagnostics.report(symptom, target, record, ref=capture_id,
+                                              origin="local", context=self._evidence_context(),
+                                              missing="capture_unavailable", **args)
+                if record is None:
+                    return empty
+                return diagnostics.report(symptom, target, record, ref="provided", **args)
+            except (JfError, ValueError, TypeError, KeyError, IndexError, OSError, OverflowError):
+                return self._error("diagnose", HostError("BAD_ARG", "Invalid evidence or diagnostic request."),
+                                   actions_taken=[], end_state="unknown")
+
+    def _diagnostic_capture(self, empty, capture, args):
+        """Only an explicit new request inside an existing reviewed Mini session."""
+        if not isinstance(capture, dict) or set(capture) != {"request_id", "nodes", "rate", "mode"}:
+            raise ValueError("incomplete capture request")
+        key, nodes, mode = capture["request_id"], capture["nodes"], capture["mode"]
+        if not isinstance(key, str) or not 1 <= len(key) <= 80 or mode not in ("analog", "logic"):
+            raise ValueError("invalid capture request")
+        if key in self._diagnosis_receipts:
+            prior, receipt = self._diagnosis_receipts[key]
+            if prior != (capture, args, empty["target"], empty["symptom"]):
+                raise ValueError("request ID conflict")
+            return dict(deepcopy(receipt), historical=True, replayed=True, actions_taken=[])
+        clips(nodes, 2)
+        if mode == "logic" and len(nodes) == 2:
+            empty["next_step"] = "need_third_approved_logic_probe"
+        elif (mode == "logic") != (len(nodes) == 3) or (args["i2c"] and
+                (mode != "logic" or not set(args["i2c"]) <= set(nodes))):
+            raise ValueError("mode and probe mismatch")
+        else:
+            _check_capture(nodes, capture["rate"], 1, False)
+            if not (self._mini and self._client and self._control and not self._lost
+                    and not self._client.halted and not self._control.blocked
+                    and not self._stop.is_set() and not self._closed and not self._guard.pending
+                    and self._guard.running_until and self._guard.clock() < self._guard.running_until
+                    and all(mode in self._guard.scopes.get(n, ()) for n in nodes)):
+                empty["next_step"] = "need_existing_probe_approval"
+            elif len(self._diagnosis_receipts) >= 128:
+                empty["next_step"] = "diagnostic_request_limit"
+            else:
+                # Reserve the ID before calling the existing bounded capture path. No retry.
+                fallback = dict(empty, ok=False, next_step="check_previous_receipt")
+                entry = deepcopy((capture, args, empty["target"], empty["symptom"]))
+                self._diagnosis_receipts[key] = entry, fallback
+                result = self.capture_signals(nodes, capture["rate"])
+                if not result["ok"] or self._lost or "capture_id" not in result:
+                    receipt = dict(empty, **result)
+                    receipt.update(ok=False, operation="diagnose", actions_taken=["capture_requested"],
+                                   end_state="unknown", next_step="check_capture_and_stop_receipt")
+                else:
+                    receipt = self.diagnose(empty["symptom"], empty["target"],
+                                            capture_id=result["capture_id"], **args)
+                    receipt.update(actions_taken=["passive_capture"], capture_id=result["capture_id"])
+                self._diagnosis_receipts[key] = entry, deepcopy(receipt)
+                return receipt
+        empty["quality"]["missing"] = [empty["next_step"]]
+        return empty
+
     def capture_signals(self, nodes: list[str], rate: int, frames: int = 1,
                         raw: bool = False) -> dict[str, Any]:
         """Two simultaneous analog inputs or a three-line rising-edge snapshot."""
         def check():
-            _check_capture(nodes,rate,frames,raw)
+            _check_capture(nodes, rate, frames, raw)
         if (self._mini or self._auto and not self._client) and (failure:=self._preflight("capture_signals",check)):
             return failure
         def run():
@@ -694,17 +791,27 @@ class AgentSession:
                 from ..host.revc import capture
                 check()
                 self._guard.probe(nodes,"analog" if analog else "logic")
-                data = capture(self._rev_c(), [clip["flip"] for clip in clips], rate, raw,
+                started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                data = capture(self._rev_c(), [clip["flip"] for clip in clips], rate, True,
                                boundary=self._boundary)
                 self._guard.probe_done()
-                return dict(ok=True, operation="capture_signals", nodes=nodes, **data)
+                until = self._guard.running_until
+                expiry = time.time() + (until - self._guard.clock()) if until is not None else None
+                data["evidence"] = dict(self._evidence_context(), time=started, load=None, power_mv=None,
+                                        expires_at=expiry)
+                capture_id = secrets.token_hex(16)
+                self._records[capture_id] = deepcopy(dict(nodes=nodes, **data))
+                if len(self._records) > 20:
+                    self._records.pop(next(iter(self._records)))
+                if not raw:
+                    del data["data_base64"], data["format"]
+                return dict(ok=True, operation="capture_signals", nodes=nodes, capture_id=capture_id, **data)
+            bursts.check(bursts.LEGACY, len(nodes), rate, frames)
             if analog:
-                if rate not in RATES or not 1 <= frames <= 32:
-                    raise HostError("BAD_ARG", f"ADC rates {RATES}, 1..32 frames")
                 if self._clip_nets():
                     raise HostError("MATRIX_BUSY", "ADC requires an empty matrix; routes unchanged")
-            elif len(set(nodes)) != 3 or not 100000 <= rate <= 6400000 or frames != 1:
-                raise HostError("BAD_ARG", "logic requires 3 distinct clips, 100000..6400000 Hz, one frame")
+            elif len(set(nodes)) != 3:
+                raise HostError("BAD_ARG", bursts.describe(bursts.LEGACY))
             if (self._profile.wire_board != "mini" or not isinstance(self._transport, SerialTransport)
                     or self._lease_ms < 4000):
                 raise HostError("UNSUPPORTED", "requires serial Mini rev B and lease >= 4000 ms")
@@ -936,9 +1043,8 @@ def _voltage_reading(node: str, window_ms: int, nets: dict[str, str],
 
 def _check_capture(nodes,rate,frames,raw):
     clips(nodes,2)
-    require(type(raw) is bool and type(frames) is int and frames==1 and type(rate) is int and
-            (len(nodes)==2 and 64000<=rate<=320000 or len(nodes)==3 and 100000<=rate<=3200000),
-            "BAD_ARG","Choose a single supported two- or three-channel capture.")
+    require(type(raw) is bool, "BAD_ARG", "raw must be a boolean")
+    bursts.check(bursts.MINI, len(nodes), rate, frames)
 
 
 def _check_scan(nodes,quick):
