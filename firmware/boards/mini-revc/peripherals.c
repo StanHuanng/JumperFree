@@ -77,11 +77,23 @@ bool hw_pwm(unsigned duty)
     TIM4->CR1=0; TIM4->DIER=0; TIM4->CCER=0;
     TIM4->PSC=0; TIM4->ARR=6399; /* 64 MHz / 6400, both pulses >= 5 us. */
     TIM4->CCR3=(6400u*duty+500u)/1000u;
-    TIM4->CCMR2=6u<<TIM_CCMR2_OC3M_Pos;
+    TIM4->CCMR2=(6u<<TIM_CCMR2_OC3M_Pos)|TIM_CCMR2_OC3PE;
     TIM4->EGR=TIM_EGR_UG; TIM4->CCER=TIM_CCER_CC3E;
     GPIOB->CRH=(GPIOB->CRH & ~15u) | 10u;
     TIM4->CR1=TIM_CR1_CEN;
     __enable_irq();
+    return !hw_trip();
+}
+
+/* End a normal burst at the period boundary. Faults and cancellation cut it immediately. */
+bool hw_pwm_finish(void)
+{
+    if (!pwm || hw_trip()) return false;
+    TIM4->CCR3=0;
+    TIM4->SR=0;
+    uint32_t start=DWT->CYCCNT;
+    while (!(TIM4->SR&TIM_SR_UIF))
+        if (hw_trip() || DWT->CYCCNT-start>7680u) return false;
     return !hw_trip();
 }
 

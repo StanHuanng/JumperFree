@@ -31,5 +31,6 @@ bool hw_sources_off(void);
 void hw_drive_guard(bool enable);
 bool hw_pwm_ready(void);
 bool hw_pwm(unsigned permille);
+bool hw_pwm_finish(void);
 void hw_drive_off(void);
 int hw_address(unsigned address);

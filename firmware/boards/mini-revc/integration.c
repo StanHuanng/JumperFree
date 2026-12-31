@@ -27,6 +27,7 @@ static bool led_busy;
 static int address_result=1;
 bool hw_pwm_ready(void) { return !led_busy && !duty; }
 bool hw_pwm(unsigned v) { if (!hw_pwm_ready()) return false; duty=v; return true; }
+bool hw_pwm_finish(void) { return duty!=0 && !hw_trip(); }
 int hw_address(unsigned address) { assert(address>=8 && address<=119); return address_result; }
 void hw_drive_off(void) { bias=0; duty=0; }
 void hw_bias(int direction) { bias=direction; }

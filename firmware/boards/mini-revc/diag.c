@@ -146,6 +146,7 @@ static void pulse_poll(Controller *c)
     }
     int done=hw_complete();
     if (!done && hw_now()-p->last<3) return;
+    if (done==1 && !hw_pwm_finish()) { hw_abort(HW_TIMER); diag_end(c,"timer"); return; }
     diag_end(c,done==1?"ok":"dma");
     if (done!=1) { hw_abort(HW_DMA); return; }
     p->minimum=4095;
