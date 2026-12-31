@@ -309,6 +309,15 @@ class Views:
         if lost or (not result.get("ok") and (name in ("guide_pins","guide_leds","execute_plan","all_open")
                                              or result.get("operation")=="guide_leds")):
             board=dict(kind="board",source="unknown",groups=[],focus=[])
+        elif (name=="run_diagnostic" and self.active and result.get("request_id")
+              and not result.get("approval") and result["request_id"] ==
+              (self.active[1].get("review",{}).get("task") or {}).get("request_id")):
+            # Revoke the one-shot controls when this task finishes, even for a rejected trial.
+            key, _ = self.active
+            self.active = self.review_key = None
+            self.follow = False
+            self._send("close",key)
+            return
         elif not result.get("ok"):
             return
         elif result.get("led") and name in ("guide_pins","guide_leds","plan_circuit","plan_net_change"):

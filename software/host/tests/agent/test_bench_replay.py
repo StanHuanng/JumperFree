@@ -1,4 +1,4 @@
-"""Optional local D0 replay. Files are input, never imported or executed."""
+"""Optional local diagnostics replay. Files are input, never imported or executed."""
 import csv
 import json
 import os
@@ -182,6 +182,10 @@ class BenchReplay(unittest.TestCase):
             self.assertEqual(packet["ack"], bool(int(row["ACK"])))
             actual.append(packet["ack"])
         self.assertEqual(actual[-6:], [False, True] * 3)
+        from jumperfree.agent.repair import recovery_evidence
+        for lost, restored in zip(actual[-6::2], actual[-5::2]):
+            self.assertEqual(recovery_evidence(lost, restored), "transition_only")
+        self.assertEqual(recovery_evidence(actual[0],actual[1]), "inconclusive")
         self.assertFalse(actual[0])
         for name, expected in [("address3C", True), ("address3D", False)]:
             data = self.wave(name)
@@ -191,12 +195,17 @@ class BenchReplay(unittest.TestCase):
             self.assertEqual(self.report(data, i2c=data["nodes"])["verdict"], "unknown")
 
     def test_repairs_and_reversed_ground(self):
+        from jumperfree.agent.repair import recovery_evidence
         rows = self.rows("repair.csv")
         self.assertEqual(len(rows), 4)
         for r in rows:
             data = dict(kind="comparison", before_mv=float(r["open_mV"]), after_mv=float(r["linked_mV"]),
                         before_code=float(r["open_adc"]), after_code=float(r["linked_adc"]))
             self.assertEqual(self.report(data)["verdict"], "both_increased")
+            # Historical analogue pairs have no independent bypass observation or authority.
+            self.assertEqual(recovery_evidence(data["before_mv"] > 2000 and data["before_code"] > 2500,
+                                               data["after_mv"] > 2000 and data["after_code"] > 2500),
+                             "transition_only")
             self.assertTrue(167 <= data["before_mv"] < 169 and 2372 <= data["after_mv"] <= 2373)
             self.assertTrue(210 <= data["before_code"] < 213 and 2942 <= data["after_code"] < 2946)
         first, = self.rows("../trace-b23/run/readings.csv")

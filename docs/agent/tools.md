@@ -56,6 +56,7 @@ exit loses the session; there is no database.
 | `describe_board` | – | local for Mini and before discovery | board name, clips (row, column), service nodes and limits, capacity, `startup_notes` |
 | `capture_signals` | `nodes`, `rate`, optional `frames` and `raw` | reviewed Mini burst | actual sample rate, statistics and a Mini capture ID |
 | `diagnose` | `symptom`, `target`, one source, optional `i2c` and `address` | none for replay | [Evidence, verdict and next step](#diagnose) |
+| `run_diagnostic` | `request_id`, `action`, `nodes`, action fields | one local review | [Bounded tests](#bounded-tests) |
 | `get_state` | – | none | confirmed netlist, or `STATE_UNCONFIRMED` after a failed change |
 | `plan_net_change` | `action`, `name`, `nodes` (omit for delete), optional `current_ma` and `guide` | LED batch when `guide=true` | plan summary, `plan_id` and optional LED guide |
 | `plan_circuit` | `signal_changes`, an array of `{action, name, nodes}` edits (omit nodes for delete), optional `guide` | LED batch when `guide=true` | compiled circuit plan, `plan_id` and optional LED guide |
@@ -199,6 +200,42 @@ For local regression, set `JF_BENCH_DIR` to a matching private bench export
 and run `python -m unittest tests.agent.test_bench_replay -v` in `software/host`
 with `PYTHONPATH=src`. The tests read paired logs and compare results with
 the export tables. Public tests use synthetic windows without that directory.
+
+## Bounded tests
+
+Use Mini through Studio for these **experimental, interruptible** tests. The
+first call opens a local review. Wait for `get_state` to show approval and
+repeat the exact arguments once. Replays of completed requests return historical
+receipts. A new ID cannot revive an approval. A different placement, mode or
+power condition requires `layout_changed`. Stop on a fault or unknown release.
+The review covers all connected members, role, 3.3 V level and quiet state.
+It grants no permission for supply, return, reset, boot or shared pins.
+
+| Action | Additional input | Evidence and limits |
+| --- | --- | --- |
+| `bias` | One Clip | Five samples with elapsed times, up to 32 ms. The 100 kΩ response gives candidates only. |
+| `i2c` | SCL and SDA, `card_id`, `address` | Isolate or silence the original master. Use existing pull-ups. Only one known 7-bit address from the bundled card's `probe.address_only` list. Never scan. No payload. NACK releases the probes. |
+| `pwm` | One Clip, integer `target_mv` in 200–3100 | At most four 10 kHz bursts from 50% duty. Mean of 256 nominal ADC readings per round, tolerance ±25 mV. No sustained drive or calibrated DC output. |
+| `repair` | Same pair, card and address plus `name` of one ordinary net | Requires the isolated, two-net fixture below. Address and idle-level retest only. |
+
+Only two direct two-terminal nets with known target pull-ups and high-impedance
+peers qualify for a trial. A reviewed I²C ACK and both idle levels at 3100–3450 mV
+form a local baseline for under 120 seconds within one session, device boot,
+layout and route epoch. A local operator checks the device and contacts, confirms
+interruption and supplies an independent terminal voltage. The grant lasts at
+most 15 seconds. Two new routed readings must disagree with that meter on the
+selected signal (2150–2750 mV) while the other signal stays high. These are
+conservative fixture checks. They do not identify a failed switch or joint.
+
+The Router excludes the original bus and compiles the trial and rollback
+before the first break. A query resolves a missing commit receipt before
+another transaction can run. One replacement is allowed. Retest a known
+restore when the trial fails. An uncertain commit, expired authorization or
+lost device during switching ends the session through the existing stop path.
+Check `stop_confirmed`, `end_state`, `recovered`, the trial and any restore
+separately. An address ACK cannot verify the display. `verified` remains false.
+The nine-setting DAC feedback loop is for a cooperating target adapter or
+offline replay only. No target programming, fault clearing or power cycling is exposed.
 
 ## MCP server
 

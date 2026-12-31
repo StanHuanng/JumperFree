@@ -294,6 +294,26 @@ class Tests(unittest.TestCase):
         self.assertFalse(r["studio_updated"])
         self.assertEqual(calls,[1])
 
+    def test_one_shot_review_is_local_and_closes_for_its_own_receipt(self):
+        import host
+        with patch.object(storage, "FOLDER", self.root), patch.object(hardware, "ports") as ports, \
+                host.StudioSession(lambda: self.fail("opened port"), board="mini-revc") as session:
+            self.assertEqual(session.active.cards,{"example_oled": (60,61)})
+            sent=[]
+            session.views.deliver=sent.append
+            card=dict(ticket="f"*32,nodes=["A2","B3"],led=None,
+                      task=dict(request_id="one",action="i2c",address=60))
+            with patch.object(presentation,"review_channel"):
+                session.views.present_review(session,card)
+            for r in [dict(request_id="one",approval="pending"),dict(request_id="other"),
+                      dict(request_id="one",historical=True)]:
+                session.views.observe("run_diagnostic",dict(ok=True,**r))
+            self.assertEqual(len(sent),1)
+            session.views.observe("run_diagnostic",dict(ok=True,request_id="one",response="ack"))
+            self.assertEqual(sent[-1]["op"],"close")
+            self.assertIsNone(session.views.review_key)
+            ports.assert_not_called()
+
     def test_diagnose_exact_history_without_view_or_port(self):
         import host
         import zlib

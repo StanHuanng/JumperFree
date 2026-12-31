@@ -179,6 +179,178 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.pipe.count("DIAG I2C"),2)
         self.assertEqual(self.pipe.count("PWR PLAN")+self.pipe.count("TXN BEGIN"),0)
 
+    def paired_screen(self):
+        self.s.active.cards={"screen":(60,61)}
+        changes=[dict(action="create",name=name,nodes=nodes)
+                 for name,nodes in [("clock",["A2","B1"]),("data",["B3","A4"])]]
+        plan=self.ok(self.s.plan_circuit(changes,guide=True))
+        pins={n:dict(name=label,role="open_drain" if n in ("A2","B3") else "high_z",
+                     pullup=n in ("A2","B3"),mv=3300,basis="held")
+              for n,label in zip(("A2","B1","B3","A4"),("SCL","CLK","SDA","DATA"))}
+        self.ok(self.s.local_review(self.s.review_card()["ticket"],
+                                   dict(pins=pins,modes=[],minutes=10,conditions=True)))
+        self.ok(self.s.execute(plan["plan_id"]))
+        self.floating = True
+        self.nack = self.bad_bypass = False
+        def levels(cmd,data):
+            count=self.pipe.count("TXN COMMIT")
+            if cmd.startswith("MEAS "):
+                fault = self.floating if cmd.startswith("MEAS 21 ") else self.bad_bypass
+                if count != 1 or not fault:
+                    data=data.replace(b"2501", b"3300")
+            if self.nack and count==3:
+                data=data.replace(b"result=ack ",b"result=nack ")
+            return data
+        self.pipe.alter=levels
+        self.floating=False
+        def baseline():
+            return self.s.active.request("base","i2c",["A2","B3"],card_id="screen",address=60)
+        self.ok(baseline())
+        self.ok(self.review(modes=["disturb"]))
+        self.assertEqual(self.ok(baseline())["idle_mv"],{"A2":3300,"B3":3300})
+        self.floating=True
+
+    def reroute(self, key="try", address=60):
+        return self.s.active.request(key,"repair",["A2","B3"],name="clock",card_id="screen",address=address)
+
+    def interruptible(self):
+        self.assertEqual(self.ok(self.reroute())["approval"],"pending")
+        review=self.s.review_card()
+        self.assertEqual(review["terminal"],"A2")
+        answer=dict(pins={},modes=["disturb"],minutes=1,conditions=True)
+        for missing in ({},{"independent_mv":2500}):
+            self.assertFalse(self.s.local_review(review["ticket"],dict(answer,**missing))["ok"])
+        self.ok(self.s.local_review(review["ticket"],dict(answer,independent_mv=3300)))
+
+    def test_repair_switch_once_with_lost_commit_receipts(self):
+        self.paired_screen()
+        self.assertFalse(self.reroute(address=61)["ok"])
+        self.interruptible()
+        old=self.s._control._confirmed["nets"]
+        self.pipe.drop.add("TXN COMMIT")
+        result=self.ok(self.reroute())
+        self.assertEqual(result["end_state"],"alternate")
+        self.assertEqual(result["trial"]["response"],"ack")
+        self.assertTrue(result["recovered"])
+        self.assertFalse(result["verified"])
+        self.assertTrue(self.ok(self.reroute())["historical"])
+        self.assertEqual(self.reroute("again")["error"]["code"],"BASELINE_REQUIRED")
+        new=self.s._control._confirmed["nets"]
+        self.assertEqual(old["data"],new["data"])
+        self.assertEqual(old["clock"]["nodes"],new["clock"]["nodes"])
+        self.assertNotEqual(old["clock"]["lines"],new["clock"]["lines"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),3)
+        self.assertEqual(self.pipe.count("TXN QUERY"),2)
+
+    def test_repair_restore_and_retest(self):
+        self.paired_screen()
+        old=self.s._control._confirmed["nets"]
+        self.interruptible()
+        self.nack=True
+        result=self.ok(self.reroute())
+        self.assertEqual(result["trial"]["response"],"nack")
+        self.assertEqual(result["restore"]["response"],"ack")
+        self.assertFalse(result["recovered"])
+        self.assertEqual(self.s._control._confirmed["nets"],old)
+        self.assertEqual(self.pipe.count("TXN COMMIT"),5)
+
+    def test_repair_disconnected_during_commit(self):
+        self.paired_screen()
+        self.interruptible()
+        self.pipe.drop.update(["TXN COMMIT","TXN QUERY"])
+        result=self.reroute()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["stop_confirmed"])
+        self.assertTrue(self.reroute()["historical"])
+        self.assertFalse(self.reroute("again")["ok"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),2)
+
+    def test_repair_no_evidence(self):
+        self.assertEqual(self.reroute()["error"]["code"],"CARD_UNKNOWN")
+        self.paired_screen()
+        self.interruptible()
+        self.floating=False
+        self.assertEqual(self.reroute()["error"]["code"],"EVIDENCE_INSUFFICIENT")
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+
+    def test_repair_missing_device_no_baseline(self):
+        self.s.active.cards={"screen":(60,)}
+        self.assertEqual(self.reroute()["error"]["code"],"BASELINE_REQUIRED")
+        self.assertEqual(self.pipe.count("TXN BEGIN"),0)
+
+    def test_repair_unstable_bypass(self):
+        self.paired_screen()
+        self.interruptible()
+        self.bad_bypass=True
+        self.assertEqual(self.reroute()["error"]["code"],"EVIDENCE_INSUFFICIENT")
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+
+    def test_repair_expired_baseline(self):
+        self.paired_screen()
+        self.interruptible()
+        now=self.s._guard.clock()
+        self.s._guard.clock=lambda:now+121
+        self.assertEqual(self.reroute()["error"]["code"],"BASELINE_REQUIRED")
+        self.assertEqual(self.pipe.count("TXN COMMIT"),1)
+
+    def test_repair_no_free_path(self):
+        from unittest.mock import patch
+        from jumperfree.service import control
+        self.paired_screen()
+        self.interruptible()
+        create=control.crossbar_create_net
+        def exhausted(state, name, nodes, *, exclude_lines):
+            denied={(chip,"X",bus) for chip,_,_ in exclude_lines for bus in range(16)}
+            return create(state,name,nodes,exclude_lines=denied)
+        with patch.object(control,"crossbar_create_net",exhausted):
+            self.assertEqual(self.reroute()["error"]["code"],"NO_FREE_PATH")
+        self.assertEqual(self.pipe.count("TXN BEGIN"),1)
+
+    def test_repair_aborted_make_restores_original(self):
+        self.paired_screen()
+        old=self.s._control._confirmed["nets"]
+        self.interruptible()
+        alter=self.pipe.alter
+        def abort_make(cmd,data):
+            count=self.pipe.count("TXN COMMIT")
+            if count==2:
+                self.pipe.abort=True
+                self.pipe.drop.add("TXN COMMIT")
+            elif count==3:
+                self.pipe.abort=False
+                self.pipe.drop.clear()
+            return alter(cmd,data)
+        self.pipe.alter=abort_make
+        result=self.ok(self.reroute())
+        self.assertEqual(result["reason"],"make_aborted")
+        self.assertEqual(result["restore"]["response"],"ack")
+        self.assertEqual(self.s._control._confirmed["nets"],old)
+        self.assertEqual(self.pipe.count("TXN COMMIT"),4)
+
+    def test_repair_unknown_during_restore_stops(self):
+        self.paired_screen()
+        self.interruptible()
+        self.nack=True
+        alter=self.pipe.alter
+        def fail(cmd,data):
+            if cmd.startswith("TXN BEGIN") and self.pipe.count("TXN COMMIT")==3:
+                self.pipe.drop.update(["TXN COMMIT","TXN QUERY","SW ALLOPEN"])
+            return alter(cmd,data)
+        self.pipe.alter=fail
+        result=self.reroute()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["stop_confirmed"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),4)
+        self.assertFalse(self.s.measure("B3")["ok"])
+
+    def test_repair_expired_after_break_stops(self):
+        self.paired_screen()
+        self.interruptible()
+        now=self.s._guard.clock()
+        self.s._guard.clock=lambda:now+(16 if self.pipe.count("TXN COMMIT")>=2 else 0)
+        self.assertTrue(self.reroute()["stop_confirmed"])
+        self.assertEqual(self.pipe.count("TXN COMMIT"),2)
+
     def test_bias_review_release_and_replay(self):
         def request(key="weak"):
             return self.s.active.request(key, "bias", ["B3"])

@@ -330,6 +330,29 @@ class ControlService:
                                base_epoch=self._epoch + 1, restore_tags=net_tags(self._confirmed))
         return removed, PreparedSignalBatch(restore, self._confirmed, self._signal_nets)
 
+    def prepare_reroute(self, name: str, node: str) -> tuple[PreparedSignalBatch, ...]:
+        """Compile both break-before-make paths, including an aborted make, before any I/O."""
+        off, aborted_restore = self.prepare_signal_exercise(name, node)
+        original = self._confirmed["nets"][name]
+        if self._epoch > 0xFFFFFFFB or len(original["nodes"]) != 2 or len(original["crosspoints"]) != 2:
+            raise HostError("SIGNAL_EXERCISE_ONLY", "Requires one two-terminal signal and four free epochs.")
+        avoid = {tuple(line) for line in original["lines"] if line[1] == "X"}
+        candidate = crossbar_create_net(off.candidate, name, original["nodes"], exclude_lines=avoid)
+        alt = candidate["nets"][name]
+        if (not avoid or avoid.intersection(map(tuple, alt["lines"])) or len(alt["crosspoints"]) != 2
+                or original["nodes"] != alt["nodes"]):
+            raise HostError("NO_FREE_PATH", "No independent direct route.")
+        tags = net_tags(self._confirmed)
+        make = compile_plan(off.candidate, candidate, self._profile,
+                            base_epoch=self._epoch + 1, restore_tags=tags)
+        trial = PreparedSignalBatch(make, state_with_tags(candidate, tags), self._signal_nets)
+        drop = compile_plan(trial.candidate, off.candidate, self._profile,
+                            base_epoch=self._epoch + 2, restore_tags=net_tags(off.candidate))
+        restore = compile_plan(off.candidate, self._confirmed, self._profile,
+                               base_epoch=self._epoch + 3, restore_tags=tags)
+        return (off, trial, PreparedSignalBatch(drop, off.candidate, off.signal_nets),
+                PreparedSignalBatch(restore, self._confirmed, self._signal_nets), aborted_restore)
+
     def require_batch_state(self) -> None:
         if self._all_opened:
             raise self._reestablish_result("plan_circuit").error

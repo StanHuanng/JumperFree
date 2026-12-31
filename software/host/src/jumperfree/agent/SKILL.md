@@ -82,6 +82,12 @@ asking the user to verify their physical placement.
 
 ## Diagnose from a record
 
+Keep active tests separate. Use `run_diagnostic` only on explicit request with
+Mini and the private Studio review channel. Never approve on the user's behalf.
+Wait for local approval, then repeat the same request ID and arguments once.
+Never try another address, request ID, pin or route automatically. A historical
+receipt grants no new authority. Stop on uncertain release or session loss.
+
 Use `diagnose` with the symptom, target and exact `capture_id` or one supplied
 `record`. For I²C give `i2c` in SCL, SDA order. Report the evidence window,
 limitations and missing inputs. A flat trace is inconclusive. ACK covers one

@@ -153,8 +153,27 @@ const assert=require('assert').strict
  assert.equal(await p.locator('#presentation').isVisible(),false)
  assert.ok((await replies()).includes('@leave'))
  assert.ok(!(await replies()).some(l=>l.startsWith('@decision:')))
+ // The one-shot interruption requires a fresh meter value on the local channel.
+ const trial={...review,ticket:'c'.repeat(32),terminal:'A3',nodes:['A3','B5'],
+  known:{A3:{name:'SCL',role:'open_drain',mv:3300},B5:{name:'SDA',role:'open_drain',mv:3300}},
+  task:{action:'repair',name:'clock',nodes:['A3','B5'],address:60}}
+ await show({kind:'board',source:'layout',groups:[],focus:trial.nodes,review:trial})
+ await send('review:'+trial.ticket+':READY')
+ const meter=p.locator('#reviewForm [name=meter]')
+ assert.equal(await meter.inputValue(),'')
+ assert.equal(await p.locator('#reviewForm [name=probe]').count(),1)
+ assert.equal(await p.locator('#reviewForm :checked').count(),0)
+ await p.locator('#reviewForm [name=conditions]').check()
+ await p.locator('#reviewForm [name=probe]').check()
+ await p.locator('#submitReview').click()
+ assert.ok(!(await replies()).some(l=>l.startsWith('@decision:')))
+ await meter.fill('3300')
+ await p.locator('#submitReview').click()
+ const decision=(await replies()).find(l=>l.startsWith('@decision:'+trial.ticket+':'))
+ assert.deepEqual(JSON.parse(decision.slice(43)),{modes:['disturb'],independent_mv:3300,
+    pins:{},minutes:30,conditions:true})
  assert.deepEqual(errors,[])
 
- console.log('parts UI passed')
+ console.log('parts and diagnostic UI passed')
  }finally{await b.close()}
 })().catch(e=>{console.error(e);process.exitCode=1})

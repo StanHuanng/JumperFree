@@ -300,7 +300,8 @@ def _parallel_groups(
 
 
 def crossbar_create_net(
-    state: dict[str, Any], net_id: str, nodes: Iterable[str], *, parallel: int = 1
+    state: dict[str, Any], net_id: str, nodes: Iterable[str], *, parallel: int = 1,
+    exclude_lines: Iterable[LineVertex] = (),
 ) -> dict[str, Any]:
     """Route a new net with a deterministic greedy Steiner approximation.
 
@@ -356,6 +357,7 @@ def crossbar_create_net(
     blocked = set(line_owners) | {
         vertex for vertex in unavailable if isinstance(vertex, tuple)
     }
+    blocked.update(exclude_lines)
     tree = _fixed_closure([members[0]], fixed, blocked)
     remaining = set(members) - {vertex for vertex in tree if isinstance(vertex, str)}
     crosspoints: set[tuple[str, int, int]] = set()

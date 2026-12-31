@@ -21,6 +21,19 @@ The [controller](controller.c) handles JF2 sessions, signal routing, measurement
 
 ### Startup lighting
 
+The experimental `bias`, `i2c` and `pwm` extensions use one supervised task slot.
+See [Host review and limits](../../../docs/agent/tools.md#bounded-tests) before use.
+Only the Host binds the local review to the whole net and device card.
+The firmware accepts a fixed action, the next task ID, decimal boot ID,
+route epoch and Clip indices. `JF2 DIAG CAPS` reports bounds and the next ID.
+An identical request for the most recent task returns its receipt. `JF2 DIAG GET`
+and `JF2 DIAG CANCEL` take its ID. An unfinished receipt has `result=pending`.
+Output is disabled before probe removal. `released=1` reflects pin mode and
+controller cleanup. The switches have no independent continuity readback.
+The 32 ms task timeout and drive watchdog are local. PWM shares TIM4 with LEDs.
+Active tasks exclude supervised power feedback and regular capture.
+These changes require separate board validation before deployment.
+
 When `bootled` is present in the extension list, `JF2 BOOTLED` reads the preset. A reply with `valid=0` means there is no saved preset. For a write, start an exclusive session and obtain a lease with the board idle and outputs off. Send
 
 ```text

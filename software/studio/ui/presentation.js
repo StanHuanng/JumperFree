@@ -180,14 +180,19 @@ function reviewForm(d){
  const mode=(key,text)=>`<label><input type="checkbox" name="probe" value="${key}" ${r.mode===key?'required':''}>${text}${r.mode===key?' · 本次':''}</label>`
  const panel=card.querySelector('aside')
  const job=r.task
+ const repair=job?.action==='repair'
+ const address=job?.address?'0x'+Number(job.address).toString(16).toUpperCase():''
  const test=job?.action==='bias'?'100 kΩ 弱下拉与上拉':
-            job?.action==='i2c'?'地址应答 · 0x'+Number(job.address).toString(16).toUpperCase():
+            repair?'换路一次 · '+job.name+' · '+address:
+            job?.action==='i2c'?'地址应答 · '+address:
             job?.action==='pwm'?'10 kHz · 均值 '+Number(job.target_mv)+' mV':''
- const permit=job?.action==='i2c'?'已核对器件卡与地址，原主机静默或已隔离。仅发一次地址，不写数据。':
+ const permit=repair?'器件在位，已排除接触和焊接问题，原主机已隔离。允许短时断开、换路和复测地址与旁路，失败时核实后恢复。':
+              job?.action==='i2c'?esc(job.nodes[0])+' SCL · '+esc(job.nodes[1])+' SDA。已核对器件与地址，原主机静默或已隔离。只测地址应答和空闲电压。':
               job?.action==='pwm'?'允许最多 4 段脉冲，按波形均值调整，每段结束释放。':'允许本次弱偏置。'
  surface.querySelector('h1').textContent=test|| (r.mode?'核对测点':'核对插接')
  panel.innerHTML=`<form id="reviewForm">
- <fieldset disabled><h2>${r.mode?'测量范围':'本次连接'}</h2>${delta}${pins}
+ <fieldset disabled><h2>${test?'本次诊断':r.mode?'测量范围':'本次连接'}</h2>${delta}${pins}
+ ${repair?'<label class="duration">'+esc(r.terminal)+' 器件端独立表读数<input type="number" name="meter" min="3100" max="3450" required> mV</label>':''}
  <div class="probe-perms">${test?'<label><input type="checkbox" required name="probe" value="disturb">'+permit+'整网已静默，无复位、启动或共享脚。</label>':mode('analog','电压与模拟波形')+mode('logic','逻辑波形 · 3.3 V')}</div>
  <label class="duration">${r.remaining==null?'运行时长':'沿用剩余时长'}
  <input type="number" min="1" max="1440" name="minutes" required value="${r.remaining==null?30:Math.max(1,Math.ceil(r.remaining/60))}" ${r.remaining==null?'':'readonly'}> 分钟</label>
@@ -196,7 +201,7 @@ function reviewForm(d){
  </fieldset>
  <div class="review-foot"><output role="status">等待连接</output>
  <div><button type="button" class="secondary" id="haltReview" disabled>停止</button>
- <button type="button" class="primary" id="submitReview" disabled>确认${r.mode?'测点':'本次连接'}</button></div></div></form>`
+ <button type="button" class="primary" id="submitReview" disabled>确认${test?'本次诊断':r.mode?'测点':'本次连接'}</button></div></div></form>`
  const form=$('#reviewForm'), submit=$('#submitReview'), halt=$('#haltReview')
  const output=form.querySelector('output'), fields=form.querySelector('fieldset')
  const rows=[...form.querySelectorAll('[data-pin]')]
@@ -209,7 +214,7 @@ function reviewForm(d){
   if(code==='READY'){fields.disabled=halt.disabled=submit.disabled=false;output.textContent='';return}
   if(code==='ACCEPTED'){
    clearTimeout(review.timer)
-   if(!r.mode)review.timer=setTimeout(()=>update('REVIEW_STALE'),300000)
+   if(!r.mode)review.timer=setTimeout(()=>update('REVIEW_STALE'),repair?15000:300000)
    fields.disabled=submit.disabled=true
    output.textContent=r.mode?'已确认测点':'已确认，等待 Agent 执行'
    return
@@ -250,7 +255,8 @@ function reviewForm(d){
   const modes=[...form.querySelectorAll('[name=probe]:checked')].map(el=>el.value)
   submit.disabled=true
   output.textContent='正在核对'
-  send({pins,modes,minutes:Number(form.elements.minutes.value),conditions:form.elements.conditions.checked})
+  send({pins,modes,minutes:Number(form.elements.minutes.value),conditions:form.elements.conditions.checked,
+        ...(repair?{independent_mv:Number(form.elements.meter.value)}:{})})
  }
  pipe.postMessage('@review:'+r.ticket)
 }

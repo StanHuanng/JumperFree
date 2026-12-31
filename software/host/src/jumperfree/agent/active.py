@@ -6,6 +6,7 @@ import time
 from ..host import HostError
 from ..service.feedback import regulate
 from ..service.safety import check_networks, check_probe, clips, ordinary, require
+from .repair import Reroute
 
 RESERVED = re.compile(r"reset|n?rst|boot|power|enable|wake|swd|jtag|^en\d*$|复位|启动|使能|供电", re.I)
 
@@ -23,8 +24,13 @@ def bias_candidates(idle, down, up, final=None):
 
 def specification(action, nodes, options):
     clips(nodes)
-    if action == "i2c":
-        require(len(nodes)==2 and set(options)=={"address","card_id"}
+    if action in ("i2c", "repair"):
+        fields = {"address", "card_id"}
+        if action == "repair":
+            fields.add("name")
+            require(isinstance(options.get("name"), str), "BAD_ARG", "Select one signal net.")
+            ordinary(options["name"])
+        require(len(nodes)==2 and set(options)==fields
                 and type(options["address"]) is int and 8<=options["address"]<=119
                 and isinstance(options["card_id"],str) and 1<=len(options["card_id"])<=80,
                 "BAD_ARG", "Specify a card, its address, SCL then SDA.")
@@ -58,12 +64,12 @@ def check_task(task, nets, facts):
         require(pin is not None and pin.mv == 3300 and not RESERVED.search(pin.name),
                 "PIN_UNSAFE", "Check every pin on the signal.")
         ordinary(pin.name)
-        if task["action"]=="i2c":
+        if task["action"] in ("i2c", "repair"):
             require(pin.role=="high_z" or (pin.role=="open_drain" and pin.pullup),
                     "PULLUP_UNKNOWN", "Verify open-drain mode and external pull-ups.")
         else:
             require(pin.role in ("input", "high_z"), "OUTPUT_CONFLICT", "A driver may be active.")
-    if task["action"]=="i2c":
+    if task["action"] in ("i2c", "repair"):
         for name, expected in zip(task["nodes"], ("SCL","SDA")):
             pin=facts[name]
             require(pin.name.strip().upper()==expected and pin.role=="open_drain" and pin.pullup,
@@ -75,6 +81,7 @@ class Active:
         self.s = session
         self.receipts = {}
         self.cards = {}
+        self.reroute = Reroute(self)
 
     def request(self, request_id, action, nodes, **options):
         s = self.s
@@ -85,7 +92,7 @@ class Active:
                         re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", request_id),
                         "BAD_ARG", "Select Mini and provide a unique request ID.")
                 task = dict(specification(action, nodes, options), request_id=request_id)
-                if action=="i2c":
+                if action in ("i2c", "repair"):
                     require(task["address"] in self.cards.get(task["card_id"], ()),
                             "CARD_UNKNOWN","Address-only probe not allowed by this device card.")
                 if request_id in self.receipts:
@@ -97,13 +104,19 @@ class Active:
                 return s._error(operation, exc)
             result = s._locked(operation, lambda: self._review_or_run(task))
             if request_id in self.receipts:
+                result.update(request_id=request_id, verified=False)
+                if result.get("stop_confirmed") is not None:
+                    result["ok"] = False
+                    result["end_state"] = "all_open" if result["stop_confirmed"] else "unknown"
                 self.receipts[request_id] = task, deepcopy(result)
             return result
 
     def _review_or_run(self, task):
         s, key = self.s, task["request_id"]
         g = s._guard
-        require(task["action"] in g.features, "UNSUPPORTED", "Diagnostic capability not advertised.")
+        repair = task["action"] == "repair"
+        capability = "i2c" if repair else task["action"]
+        require(capability in g.features, "UNSUPPORTED", "Diagnostic capability not advertised.")
         require(not s._shown_plan and not g.inflight, "BUSY", "Finish the existing review.")
         g.control.require_batch_state()
         nets = g.control.signal_networks()
@@ -111,12 +124,17 @@ class Active:
         check_probe(nets, task["nodes"], "logic", g.facts)
         if all(n in g.facts for n in members):
             check_task(task, nets, g.facts)
+        if repair:
+            self.reroute.validate(task)
+            terminal = self.reroute.terminal(task)
         pending = g.pending
         require(not pending or pending.get("task") == task, "BUSY", "Another review is open.")
         if not pending:
             g.verify()
             g.review(None, members, [], None, None)
             g.pending["task"] = deepcopy(task)
+            if repair:
+                g.pending["terminal"] = terminal
         if not g.permit:
             return dict(ok=True, operation="run_diagnostic", request_id=key, approval="pending",
                         actions_taken=[], verified=False)
@@ -133,10 +151,12 @@ class Active:
         self.receipts[key] = task, dict(ok=False, request_id=key, end_state="unknown",
                                        error=dict(code="INTERRUPTED", message="No final receipt."))
         try:
-            result = self.perform(task)
+            if repair:
+                result = self.reroute.attempt(task, grant["independent_mv"])
+            else:
+                result = self.perform(task)
             result.update(ok=True, operation="run_diagnostic", request_id=key, verified=False,
                           epoch=g.control.epoch, actions_taken=[task["action"]])
-            self.receipts[key] = task, deepcopy(result)
             return result
         finally:
             g.inflight = None
@@ -196,13 +216,18 @@ class Active:
         return dict(setting=duty, id=r["id"], mv=mv(total/256), power_ok=True,
                     released=True, valid=valid)
 
+    def address(self, task):
+        r = self.exchange(dict(task, action="i2c"), task["address"])
+        require(r.get("address")==str(task["address"]), "STATE_MISMATCH","Unexpected address.")
+        self.s._guard.probe_done()
+        return dict(end_state="released", task_id=r["id"], address=task["address"],
+                    response=r["result"], extra_pullup=False, function="unknown")
+
     def perform(self, task):
         if task["action"]=="i2c":
-            r = self.exchange(task, task["address"])
-            require(r.get("address")==str(task["address"]), "STATE_MISMATCH","Unexpected address.")
-            self.s._guard.probe_done()
-            return dict(end_state="released",task_id=r["id"],address=task["address"],
-                        response=r["result"], extra_pullup=False, function="unknown")
+            result = self.address(task)
+            self.reroute.observe(task, result)
+            return result
         if task["action"]=="pwm":
             result = regulate("pwm",lambda d,t:self.pwm_sample(task,d,t),task["target_mv"])
             return dict(result, conversion="nominal_adc", frequency_hz=10000,

@@ -173,6 +173,9 @@ Guided plans open one review in Studio. Never click, fill or automate a review o
 behalf. Chat, a displayed board, draft and LEDs cannot approve wiring. Wait for the user.
 Use get_state to check approval, then execute_plan once. Retries return historical receipts.
 Measurement-only reviews authorize the shown modes, then repeat the requested measurement.
+Keep diagnose read-only. Use run_diagnostic only on explicit request. Wait for approval
+in get_state, then repeat the same request_id and arguments once. Never scan, authorize
+from chat or treat NACK as grounds for rerouting. Stop if release cannot be confirmed.
 For a change to placement, direction, power or pin modes call layout_changed before any move.
 Do not direct a move until release is confirmed. all_open ends the session. No auto-rearm. Stop on a fault, an
 unresolved write or SESSION_LOST. Device acknowledgement cannot verify a physical connection.

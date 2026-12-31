@@ -194,6 +194,7 @@ class MiniSafety:
             return None
         return dict(ticket=p["ticket"],mode=p["mode"],nodes=list(p["nodes"]),
                     task=deepcopy(p.get("task")),
+                    terminal=p.get("terminal"),
                     expires_in=max(0,int(p["expires"]-self.clock())),
                     changes=deepcopy(p["changes"]),led=deepcopy(p["led"]),
                     known={n:vars(self.facts[n]).copy() for n in p["nodes"] if n in self.facts},
@@ -212,8 +213,14 @@ class MiniSafety:
         if answer is None:
             self.cancel()
             return
+        fields={"conditions","pins","modes","minutes"}
+        if p.get("terminal"):
+            fields.add("independent_mv")
+            require(type(answer) is dict and type(answer.get("independent_mv")) is int
+                    and 3100<=answer["independent_mv"]<=3450,
+                    "NEEDS_CONFIRMATION","Check the remote terminal with an independent meter.")
         require(not self.permit and type(answer) is dict and
-                set(answer)=={"conditions","pins","modes","minutes"} and answer["conditions"] is True,
+                set(answer)==fields and answer["conditions"] is True,
                 "NEEDS_CONFIRMATION","Check placement, reference, operating conditions and safe disconnection.")
         pins=answer["pins"]
         require(type(pins) is dict and set(pins)==set(p["nodes"])-self.facts.keys(),
@@ -242,7 +249,9 @@ class MiniSafety:
             self.running_until=until
             self.active_ticket=ticket
             self.permit=dict(task=deepcopy(p["task"]),until=min(p["expires"],until),
-                             ticket=ticket)
+                             ticket=ticket,independent_mv=answer.get("independent_mv"))
+            if p.get("terminal"):
+                self.permit["until"]=min(self.permit["until"],now+15)
             return
         scope={n:self.scopes.get(n,frozenset())|frozenset(modes) for n in p["nodes"]}
         self.active_ticket=ticket

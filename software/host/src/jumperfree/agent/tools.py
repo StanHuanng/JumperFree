@@ -98,6 +98,8 @@ TOOL_DESCRIPTIONS = {
         "review of all pins. Wait for local approval, then repeat the identical arguments and ID. "
         "Bias briefly applies weak pulls. I2C requires a trusted card_id and one known address, "
         "nodes in SCL,SDA order. Never scan. PWM targets a short 10 kHz waveform mean in mV. "
+        "Repair requires a recent matching I2C baseline, the exact signal net name, independent "
+        "local evidence and explicit approval to interrupt once and retest address and bypass. "
         "Never retry with another ID or assume device identity."),
     "diagnose": (
         "Analyze one historical capture_id or provided record, without opening a port or Studio. "
@@ -178,7 +180,8 @@ TOOL_SCHEMAS = {
         ("capture_signals", bursts.schema(bursts.MINI)),
         ("run_diagnostic", _schema({
             "request_id": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
-            "action": {"type":"string","enum":["bias","i2c","pwm"]},
+            "action": {"type":"string","enum":["bias","i2c","pwm","repair"]},
+            "name": {"type":"string","minLength":1,"maxLength":40},
             "nodes": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2},
             "address": {"type":"integer","minimum":8,"maximum":119},
             "card_id": {"type":"string","maxLength":80},
