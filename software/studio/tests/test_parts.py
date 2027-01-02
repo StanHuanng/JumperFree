@@ -89,9 +89,9 @@ class PartsTests(unittest.TestCase):
         self.assertEqual(len(self.sent),1)
 
     def test_restart_variants_and_cards(self):
-        for names in [["GND","VCC","SDA","SCL"],["GND","VCC","SCL","SDA"]]*2:
-            self.start()
-            self.assertEqual(self.submit(entered(names)),"SAVED")
+        for idx,names in enumerate([["GND","VCC","SDA","SCL"],["GND","VCC","SCL","SDA"]]*2):
+            self.start([dict(ITEM,item_id=f"display{idx}")])
+            self.assertEqual(self.submit(entered(names,key=f"display{idx}")),"SAVED")
         self.remote=host.mcp.McpServer(self.session_for_test())
         cards=self.call("list_module_cards")["cards"]
         self.assertEqual([c["source"] for c in cards[:3]],["personal","personal","example"])
@@ -135,10 +135,10 @@ class PartsTests(unittest.TestCase):
         self.submit(entered())
         key=self.result()["items"][0]["card_id"]
         placed=[dict(ITEM,item_id=i,need=["placement"],candidate_ids=[key]) for i in ("x","y")]
-        self.start(placed+[ITEM,dict(ITEM,item_id="no"),dict(ITEM,item_id="maybe")])
+        self.start(placed+[dict(ITEM,item_id="another"),dict(ITEM,item_id="no"),dict(ITEM,item_id="maybe")])
         ans=[dict(choice="selected",item_id=i,card_id=key,placement=dict(POS,clip=c))
              for i,c in (("x","A3"),("y","B5"))]
-        self.assertEqual(self.submit(*ans,entered(),dict(item_id="no",choice="unavailable"),
+        self.assertEqual(self.submit(*ans,entered(key="another"),dict(item_id="no",choice="unavailable"),
                                      dict(item_id="maybe",choice="unsure")),"SAVED")
         a,b,c,no,maybe=self.result()["items"]
         self.assertEqual(a["card_id"],b["card_id"])
@@ -154,6 +154,88 @@ class PartsTests(unittest.TestCase):
         self.assertIsNone(self.session._guard.permit)
         self.assertFalse(set(storage.card_detail(key)) & {"placement","clip","mapping","ticket","supply","permission"})
         self.assertFalse(self.session_for_test().parts.hints()[0])
+
+    def test_unknown_variant_to_preview_and_reuse(self):
+        model=dict(kind="custom",rows=1,cols=4)
+        item=dict(item_id="sensor",name="四针传感器",model=model,need=["variant","pins"],
+                  variants=[dict(labels=[*first,"SCL","SDA"],reference=ref)
+                            for first,ref in [(("GND","VCC"),"排针 A"),(("VCC","GND"),"排针 B")]])
+        self.start([item])
+        data=self.sent[-1]["data"]
+        ids=data["items"][0]["candidate_ids"]
+        self.assertEqual(len(ids),2)
+        self.assertEqual(self.request([item])["request_id"],self.key)
+        self.assertEqual(self.submit(dict(item_id="sensor",choice="selected",card_id=ids[1])),"SAVED")
+        card=self.result()["items"][0]
+        self.assertEqual(card["pins"],["VCC","GND","SCL","SDA"])
+        self.assertEqual(card["reference_source"],"排针 B")
+        self.assertEqual(card["field_sources"]["r1c1"],"selected")
+        match=dict(item_id="sensor",name=item["name"],need=["pins"],reuse_id=card["card_id"])
+        self.assertEqual(self.request([match])["status"],"completed")
+        instances=[dict(item_id=k,card_id=card["card_id"],rotations=[0,180],
+                        placement=dict(POS,clip=c)) for k,c in (("s","A1"),("t","B2"))]
+        request=dict(instances=instances,connections=[dict(name="clock",pins=["s:r1c3","t:r1c3"])])
+        plan=self.call("plan_placement",**request)
+        self.assertEqual(plan,self.call("plan_placement",**request))
+        candidate=plan["candidates"][0]
+        self.assertFalse(candidate["moved"])
+        self.assertEqual(candidate["signal_changes"][0]["nodes"],["A3","B4"])
+        r=self.call("preview_circuit",assume_empty=True,signal_changes=candidate["signal_changes"],
+                    placement=candidate["signal_pins"])
+        self.assertEqual(r["routing"],"feasible")
+        self.assertIn("pin:A3",r["unknowns"])
+        self.assertEqual(len(self.sent),1)
+        self.assertFalse(self.session._guard.permit or self.session._guard.plans)
+
+    def test_mixed_batch_partial_fields_and_no_repeat(self):
+        self.start()
+        self.submit(entered())
+        key=self.result()["items"][0]["card_id"]
+        items=[dict(ITEM,reuse_id=key),dict(ITEM,item_id="two",missing_slot_ids=["r1c3","r1c4"],
+              known_labels=dict(r1c1="GND",r1c2="VCC"),suggestions=dict(r1c3=["SCL","SCK"],r1c4=["SDA"])),
+              dict(ITEM,item_id="three")]
+        self.start(items)
+        self.assertEqual([i["item_id"] for i in self.sent[-1]["data"]["items"]],["two","three"])
+        self.assertEqual(self.submit(entered(key="two"),dict(item_id="three",choice="unsure")),"SAVED")
+        self.assertEqual(self.result()["items"][2]["unresolved"],ITEM["need"])
+        self.assertEqual(self.request(items)["status"],"completed")
+        self.assertEqual(self.request([dict(items[-1],name="new tab",need=["pins"])])["status"],"completed")
+        self.assertEqual(len(self.sent),2)
+
+    def test_mapped_candidate_can_only_veto_local_review(self):
+        from jumperfree.service.safety import Pin
+        from jumperfree.host import HostError
+        previous=self.session._layout_identity()
+        self.start([dict(ITEM,need=["placement"],evidence=[
+            dict(id="r1c3",reference="label",scope="module",mv=3300)])])
+        self.assertEqual(self.submit(entered(placement=POS)),"SAVED")
+        self.assertNotEqual(self.session._layout_identity(),previous)
+        check=self.session._guard.check_evidence
+        check({"A5":Pin("SCL","input",3300,"fixed",False)})
+        with self.assertRaises(HostError):
+            check({"A5":Pin("SCL","input",1800,"fixed",False)})
+        self.assertFalse(self.session._guard.facts or self.session._guard.permit)
+        self.call("layout_changed")
+        check({"A5":Pin("SCL","input",1800,"fixed",False)})
+
+    def test_evidence_never_authorizes_or_relabels(self):
+        claims=[dict(id="r1c3",reference="sheet",scope="module",mv=v) for v in (1800,3300)]
+        for extra in [dict(suggestions=dict(r1c5=["SDA"])),dict(evidence=[dict(claims[0],trusted=True)]),
+                      dict(variants=[dict(labels=["<script>"]*4,reference="manual")]),
+                      dict(suggestions=dict(r1c1=["x"]*9)),dict(missing_slot_ids=["r1c1"])]:
+            self.assertFalse(self.request([dict(ITEM,**extra)])["ok"])
+        self.start([dict(ITEM,evidence=claims,need=["pins","signal_mv"])])
+        self.assertEqual(self.submit(entered(signal_mv=3600)),"INVALID")
+        a=entered(["GND","GND","NC",None],signal_mv=None)
+        a["pin_slots"][-1]["empty"]=True
+        self.assertEqual(self.submit(a),"SAVED")
+        r=self.result()["items"][0]
+        self.assertEqual(r["unknown_slots"],[])
+        self.assertEqual(r["unresolved"],["signal_mv","electrical_conflict"])
+        self.assertEqual(r["conflicts"][0]["values"],[1800,3300])
+        self.assertFalse(self.call("plan_placement",instances=[dict(item_id="x",card_id=r["card_id"])])["ok"])
+        self.assertFalse(self.call("execute_plan",plan_id=r["card_id"])["ok"])
+        self.assertIsNone(self.session._guard.permit)
 
     def test_geometry(self):
         dual=dict(OLED,rows=2)
@@ -193,9 +275,9 @@ class PartsTests(unittest.TestCase):
         self.start([item])
         self.assertEqual(self.submit(entered(placement=anchor)),"SAVED")
         self.assertEqual(self.session.parts.hints(),([],{}))
-        self.start([item])
+        self.start([dict(item,item_id="other")])
         self.assertIn("A4",self.sent[-1]["data"]["occupied"])
-        self.assertEqual(self.submit(entered(placement=POS)),"SAVED")
+        self.assertEqual(self.submit(entered(key="other",placement=POS)),"SAVED")
         self.assertIsNone(self.result()["items"][0]["placement"]["mapping"])
         self.call("layout_changed")
         self.start([item])

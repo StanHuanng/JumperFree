@@ -11,6 +11,45 @@
  const toggle=bar.querySelector('[data-window=maximize]')
  const close=bar.querySelector('[data-window=close]')
  const surface=$('#presentation')
+ // Only a deliberate Tab moves focus to Stop. Restoring a window must
+ // never put an action under the key that submitted the previous form.
+ document.addEventListener('keydown',e=>{
+  if(e.key!=='Tab'||e.shiftKey||e.altKey||e.ctrlKey||e.metaKey||surface.open||modal.open)return
+  const stop=$('#experimentStop')
+  if(stop&&!stop.disabled&&(e.target===document.body||e.target.id==='experimentStatus')){
+   e.preventDefault()
+   stop.focus({preventScroll:true})
+  }
+ })
+ if(window.studioAudit){
+  const record=(event,via)=>pipe.postMessage('@audit:'+(via?via+'.':'')+event)
+  let keyTarget=null
+  document.addEventListener('keydown',e=>{
+   keyTarget=e.isTrusted&&['Enter',' '].includes(e.key)?e.target:null
+  },true)
+  document.addEventListener('keyup',()=>{keyTarget=null},true)
+  document.addEventListener('pointerdown',()=>{keyTarget=null},true)
+  const buttons={haltReview:'cancel',returnReview:'back',experimentStop:'stop',dismissView:'dismiss'}
+  document.addEventListener('click',e=>{
+   const el=e.target.closest('button,input,summary')
+   if(!el||el.disabled)return
+   const via=!e.isTrusted?'program':el===keyTarget?'keyboard':
+    e.pointerType==='mouse'?'mouse':e.pointerType?'pointer':'indirect'
+   if(el.dataset.window)return record(el.dataset.window,via)
+   if(el.id==='submitReview')return record($('#reviewForm .verify-list')?.hidden?'missing':'approve',via)
+   if(el.id==='haltReview'&&el.textContent==='停止')return record('stop',via)
+   if(el.name==='missing')return record(el.checked?'check':'uncheck',via)
+   if(el.matches('#reviewForm summary'))return record('details',via)
+   if(Object.hasOwn(buttons,el.id))record(buttons[el.id],via)
+  },true)
+  surface.addEventListener('cancel',e=>{if(e.isTrusted)record('escape','keyboard')})
+  document.addEventListener('focusin',e=>{
+   const key={experimentStop:'stop',experimentStatus:'status',submitReview:'submit',haltReview:'cancel'}[e.target.id]
+   if(key)record('focus-'+key)
+  })
+  window.addEventListener('focus',()=>record('focus'))
+  window.addEventListener('blur',()=>record('blur'))
+ }
  // Delegate only to the view's cancel action, which also guards in-flight saves.
  function dismissView(){surface.querySelector('#dismissView')?.click()}
  bar.addEventListener('click',ev=>{
@@ -20,7 +59,12 @@
   pipe.postMessage('@window:'+button.dataset.window)
  })
  pipe.addEventListener('message',({data})=>{
-  if(data==='window:dismiss'&&surface.open)return dismissView()
+  if(data==='window:restored'&&!surface.open&&!modal.open)
+   return $('#experimentStatus')?.focus({preventScroll:true})
+  if(data==='window:dismiss'&&surface.open){
+   if(window.studioAudit)pipe.postMessage('@audit:native-close')
+   return dismissView()
+  }
   if(data!=='window:maximized'&&data!=='window:normal')return
   const max=data==='window:maximized'
   toggle.dataset.window=max?'restore':'maximize'

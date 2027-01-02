@@ -12,11 +12,14 @@ plan_id, its visible guide and, for Mini, an independent local review.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
+import secrets
 import sys
 import threading
-from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from ..board import BoardProfile
@@ -27,11 +30,15 @@ from ..host import DeviceClient, HostError
 from ..host.jf2_session import Jf2Session
 from ..host.mock_device import MockDevice
 from ..host.transport import Transport, SerialTransport
-from ..host.revb import RevB, RATES
+from ..host.revb import RevB
+from ..host import bursts
+from ..service import diagnostics
 from ..service.control import ControlResult, ControlService, PreparedSignalBatch
 from .ports import open_board, probe_info
 from .mini import MiniSafety
+from .active import Active
 from ..service.safety import clips, ordinary, require
+from ..service.preview import capabilities, preview
 
 LEASE_MS = 5000
 HEARTBEAT_S = 1.0
@@ -66,6 +73,10 @@ def _log(message: str) -> None:
     print(f"[jumperfree] {message}", file=sys.stderr, flush=True)
 
 
+class _BoundaryStop(HostError):
+    """Local cancellation between exchanges, never raised by a device or transport."""
+
+
 class AgentSession:
     """Single owner; every tool call and every heartbeat runs under one lock."""
 
@@ -77,11 +88,14 @@ class AgentSession:
         self._heartbeat_s = heartbeat_s
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        # A stop may arrive while the read-only heartbeat owns _lock.
+        self._requested_end = threading.Event()
         self._mini = board == "mini-revc"
         self._auto = False
         self._stop_receipt: dict[str, Any] | None = None
         self._probe_active = False
         self._guard = MiniSafety(self)
+        self.active = Active(self)
         self._thread: threading.Thread | None = None
         self._transport: Transport | None = None
         self._client: DeviceClient | None = None
@@ -94,6 +108,9 @@ class AgentSession:
         self._plans: dict[str, _Plan | _SignalPlan] = {}
         self._shown_plan: str | None = None
         self._capture = None
+        self._records = {}
+        self._diagnosis_receipts = {}
+        self._device_ref = None
         self._pair = False
         self._power_status = False
         self._ping_seq = 0
@@ -183,6 +200,8 @@ class AgentSession:
         self._control = ControlService(client, profile, label)
         self._profile, self._label = profile, label
         if self._mini:
+            uid = info.get("uid") or info.get("serial")
+            self._device_ref = hashlib.sha256(uid.encode()).hexdigest()[:16] if uid else None
             self._control.authorize_batch = self._guard.authorize_batch
             self._guard.features = set((info.get("caps","")+","+info.get("ext","")).split(","))
         self._last_up = None
@@ -217,7 +236,11 @@ class AgentSession:
                 if self._client.halted or self._control.blocked:
                     raise HostError("STATE_UNCONFIRMED", "control blocked")
             except HostError as exc:
+                if self._yield_to_stop(exc):
+                    return
                 self._mark_lost(exc)
+                return
+            if self._stop.is_set():
                 return
         self._ping_seq += 1
         try:
@@ -232,11 +255,46 @@ class AgentSession:
             self._mark_lost(HostError("DEVICE_REBOOTED", "device restarted"))
         self._last_up = up
 
+    def _yield_to_stop(self, error):
+        # Only a cooperative boundary in the heartbeat may yield release ownership.
+        # Device, transport, expiry and transactional failures always take precedence.
+        return (error.code=="STOP_REQUESTED" and self._requested_end.is_set()
+                and self._stop.is_set() and not self._lost and not self._stop_receipt
+                and not self._client.halted and not self._control.blocked and not self._probe_active
+                and not self._guard.inflight)
+
     def _boundary(self) -> None:
         if self._stop.is_set():
-            raise HostError("STOP_REQUESTED", "stop requested")
+            raise _BoundaryStop("STOP_REQUESTED", "stop requested")
         if self._mini:
             self._guard.boundary()
+
+    def _end_supervisor(self):
+        self._rev_c().request(("PWR", "END"))
+
+    def _after_open(self):
+        """Optional non-claiming telemetry after an emergency open ACK."""
+
+    def _cancel_capture(self, error):
+        # No outstanding wire request at a local boundary. END aborts the
+        # temporary probe and tears down the whole session. Never resume it.
+        if not (isinstance(error, _BoundaryStop) and self._requested_end.is_set()
+                and self._stop.is_set() and self._power_status and not self._lost
+                and not self._stop_receipt and not self._client.halted
+                and not self._control.blocked and not self._guard.inflight):
+            return False
+        try:
+            self._guard.boundary()
+        except HostError as expired:
+            self._mark_lost(expired)
+            return False
+        receipt = self._release(emergency=False)
+        receipt.update(stop_reason=error.code, capture_stage=error.details.get("capture_stage","probe_check"))
+        if "page" in error.details:
+            receipt["capture_page"] = error.details["page"]
+        if receipt["stop_confirmed"]:
+            self._probe_active = False
+        return True
 
     def _release(self, *, emergency: bool) -> dict[str, Any]:
         """Caller owns the session lock. Never connect or re-arm from this path."""
@@ -245,15 +303,17 @@ class AgentSession:
         self._stop.set()
         self._guard.invalidate()
         self._invalidate_plans()
-        receipt = dict(stop_confirmed=False, state_known=False)
+        receipt = dict(stop_confirmed=False, state_known=False,
+                       release_path="emergency" if emergency else "normal")
         self._stop_receipt = receipt
         if not self._client or self._closed:
             return receipt
         try:
             if not emergency and self._power_status:
                 try:
-                    self._rev_c().request(("PWR", "END"))
-                except (JfError, OSError):
+                    self._end_supervisor()
+                except (JfError, OSError) as exc:
+                    receipt.update(release_path="fallback",end_error=getattr(exc,"code","TRANSPORT_ERROR"))
                     self._client.all_open()
             else:
                 self._client.all_open()
@@ -261,6 +321,11 @@ class AgentSession:
             receipt["stop_error"] = getattr(exc, "code", "TRANSPORT_ERROR")
         else:
             receipt.update(stop_confirmed=True, state_known=True)
+            if emergency or receipt["release_path"] == "fallback":
+                try:
+                    self._after_open()
+                except (JfError, OSError):
+                    pass  # The open ACK and the readback are separate evidence.
             # A clean release must relinquish the OS handle too. Failed stops keep
             # the existing transport solely for an explicit stop retry.
             try:
@@ -299,14 +364,21 @@ class AgentSession:
                     try:
                         self._boundary()
                     except HostError as exc:
+                        if operation == "capture_signals" and isinstance(exc, _BoundaryStop):
+                            exc.details["capture_stage"] = "probe_done"
+                            raise
                         self._mark_lost(exc)
                 if self._mini and self._lost:
                     result["stop_reason"]=self._lost.code
                     result.update(self._stop_receipt or {})
+                if self._mini:
+                    self._evidence(operation,result)
                 if self._mini and operation=="execute_plan" and result.get("apply"):
                     self._guard.remember(result["plan_id"],result)
                 return result
             except JfError as exc:
+                if self._mini and self._client and operation == "capture_signals" and self._cancel_capture(exc):
+                    return self._error(operation, exc, **self._stop_receipt)
                 if self._mini and self._client and not self._lost and not self._stop_receipt and (
                         self._probe_active or self._client.halted or self._control.blocked or
                         exc.code in {"DEVICE_FAULT","DEVICE_REBOOTED","TIMEOUT","SHORT_WRITE",
@@ -364,11 +436,15 @@ class AgentSession:
                          "tell the user each pin's lit clip and color",
                          "wait once if the user must place or verify parts", "execute_plan(plan_id)"],
         }
+        if profile.wire_board in ("mini", "mini-revc"):
+            limits = bursts.MINI if profile.wire_board == "mini-revc" else bursts.LEGACY
+            result["capture"] = bursts.describe(limits)
         if profile.wire_board == "mini-revc":
             result["capacity"]["note"] = "One BUS per signal. All U307 paths are reserved."
             result["electrical"] = "Signal routing only. No supply or return nets through the matrix."
             result["power"] = None
             result["source"] = "local"
+            result["capabilities"] = self._capabilities()
             result["workflow"] = ["plan_circuit(guide=true)", "Verify pins and signals in Studio once",
                                   "execute_plan(plan_id) after approval"]
         return result
@@ -380,10 +456,93 @@ class AgentSession:
         if self._mini or (not self._client and self._expected_board is None):
             with self._lock:
                 try:
-                    return self._guard.status()
+                    result = self._guard.status()
+                    result["capabilities"] = self._capabilities()
+                    result["state_ref"] = self._state_ref() if result.get("state_known") else None
+                    return result
                 except HostError as exc:
                     return self._error("query",exc)
         return self._locked("query", lambda: self._control.query().as_dict())
+
+    def _layout_identity(self):
+        return self._guard.layout
+
+    def _state_ref(self):
+        # Only the caller holding _lock may use this cached identity. Never call _ensure here.
+        g=self._guard
+        if (not self._mini or not self._client or not self._control or self._lost or self._closed or
+                self._stop.is_set() or self._stop_receipt or self._control.blocked or self._client.halted or
+                g.running_until is not None and g.clock()>=g.running_until):
+            return None
+        data=json.dumps([g.serial,self._client.boot,self._layout_identity(),self._control.epoch],separators=(",",":"))
+        return "state_"+hashlib.sha256(data.encode()).hexdigest()[:32]
+
+    def _evidence(self, operation, result):
+        if operation not in {"execute_plan","measure_voltage","scan_voltages","capture_signals"}:
+            return
+        if not result.get("ok") and not result.get("apply"):
+            return
+        result.update(source="device",observed_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                      state_ref=self._state_ref(),historical=False,actions_taken=[operation])
+        if operation=="execute_plan":
+            result["observations"]=dict(command="acknowledged" if result["ok"] else "unconfirmed",
+                                        configuration_epoch=result.get("epoch"))
+            result["evidence_refs"]=[result["plan_id"]]
+            result["unknowns"]=["electrical_continuity","communication","target_function"]
+        else:
+            # Keep the original measurements inline, never duplicate the sample payload.
+            result["observations"]={k:result[k] for k in
+                ("node","nodes","volts","sample_hz","mode","samples") if k in result}
+            if "measurements" in result:
+                result["observations"]["nodes"]=[v["node"] for v in result["measurements"]]
+            result["unknowns"]=["communication","target_function"]
+            result["evidence_refs"]=[]
+
+    def _capabilities(self):
+        guard=self._guard
+        stopped=bool(self._closed or self._stop.is_set() or self._lost or self._stop_receipt)
+        count=None if stopped or not self._control else len(self._control.signal_networks())
+        cap=capabilities(guard.features if self._client else None, count, stopped=stopped,
+                         busy=bool(guard.pending and not guard.permit))
+        if stopped or not self._client:
+            return cap
+        if guard.permit and guard.clock()<guard.permit["until"] and not self._control.blocked:
+            cap["available"].append("execute_plan")
+            cap["requires"]=["matching_plan","device_recheck"]
+        if not self._shown_plan and not guard.pending and guard.running_until and guard.clock()<guard.running_until:
+            cap["probe_scope"]={n:sorted(m) for n,m in guard.scopes.items() if m}
+            if "meas" in guard.features and any("analog" in m for m in guard.scopes.values()):
+                cap["available"].extend(["measure_voltage","scan_voltages"])
+            if "capture" in guard.features and any(guard.scopes.values()):
+                cap["available"].append("capture_signals")
+        return cap
+
+    def preview_circuit(self, signal_changes, assume_empty=False, placement=None, measurement=None):
+        with self._lock:
+            base=dict(operation="preview_circuit",verified=False,actions_taken=[])
+            try:
+                require(self._mini or self._expected_board is None and not self._client,
+                        "UNSUPPORTED","Preview requires Mini.")
+                _validate_signals(signal_changes,False)
+                snapshot=None
+                if not assume_empty and self._control and not (
+                        self._lost or self._closed or self._stop.is_set() or self._stop_receipt):
+                    self._guard.boundary()
+                    snapshot=self._control.signal_snapshot()
+                data=preview(signal_changes,snapshot,self._guard.facts if snapshot else {},
+                             assume_empty,placement,measurement)
+                if snapshot:
+                    data["state_ref"]=self._state_ref()
+                    if measurement:
+                        feature="capture" if "rate" in measurement else "meas"
+                        require(feature in self._guard.features,"UNSUPPORTED","Missing device capability.",
+                                feature=feature)
+                return dict(base,ok=True,**data)
+            except JfError as exc:
+                verdict="insufficient" if exc.code in {"PIN_UNKNOWN","PULLUP_UNKNOWN","VOLTAGE_UNKNOWN",
+                                                         "MODE_UNKNOWN","STATE_UNCONFIRMED"} else "infeasible"
+                return dict(base,ok=False,verdict=verdict,error=exc.as_dict(),
+                            next="Review the conflicting net, pins or probe requirements.")
 
     def review_card(self):
         with self._lock:
@@ -449,7 +608,8 @@ class AgentSession:
             return result
         return self._locked("plan", run)
 
-    def plan_circuit(self, signal_changes: list[dict[str, Any]], guide: bool = False) -> dict[str, Any]:
+    def plan_circuit(self, signal_changes: list[dict[str, Any]], guide: bool = False,
+                     state_ref: str | None = None) -> dict[str, Any]:
         operation = "plan_circuit"
         if (self._mini or self._auto and not self._client) and (failure:=self._preflight(operation,lambda:_validate_signals(signal_changes,guide))):
             return failure
@@ -491,7 +651,13 @@ class AgentSession:
             }
             return self._finish_plan(result, plan_id, guide)
 
-        return self._locked(operation, run)
+        with self._lock:
+            if state_ref is not None and (not isinstance(state_ref,str) or state_ref!=self._state_ref()):
+                return self._error(operation,HostError("STATE_STALE","Read current state and recalculate."))
+            result=self._locked(operation, run)
+            if self._mini and result.get("ok"):
+                result["state_ref"]=self._state_ref()
+            return result
 
     def _finish_plan(self, result: dict[str, Any], plan_id: str, guide: bool) -> dict[str, Any]:
         result["plan_id"] = plan_id
@@ -677,11 +843,98 @@ class AgentSession:
 
         return self._locked(operation, run)
 
+    def _evidence_context(self):
+        if not (self._mini and self._client and self._control):
+            return {}
+        return dict(device=self._device_ref, boot=self._client.boot, epoch=self._control.epoch,
+                    layout=self._guard.layout,
+                    session=hashlib.sha256(self._guard.serial.encode()).hexdigest()[:16])
+
+    def _read_capture(self, capture_id):
+        from ..host.revc import capture_record
+        stored = self._records.get(capture_id)
+        return capture_record(stored) if stored else None
+
+    def diagnose(self, symptom, target, *, capture_id=None, record=None, i2c=None, address=None,
+                 capture=None):
+        """One named window. Never fall through from history to a device request."""
+        with self._lock:
+            try:
+                args = dict(i2c=i2c, address=address)
+                empty = diagnostics.report(symptom, target, **args)
+                if sum(x is not None for x in (capture_id, record, capture)) > 1:
+                    raise ValueError("choose a single source")
+                if capture is not None:
+                    return self._diagnostic_capture(empty, capture, args)
+                if capture_id is not None:
+                    if not isinstance(capture_id, str) or not 1 <= len(capture_id) <= 80:
+                        raise ValueError("invalid capture ID")
+                    record = self._read_capture(capture_id)
+                    return diagnostics.report(symptom, target, record, ref=capture_id,
+                                              origin="local", context=self._evidence_context(),
+                                              missing="capture_unavailable", **args)
+                if record is None:
+                    return empty
+                return diagnostics.report(symptom, target, record, ref="provided", **args)
+            except (JfError, ValueError, TypeError, KeyError, IndexError, OSError, OverflowError):
+                return self._error("diagnose", HostError("BAD_ARG", "Invalid evidence or diagnostic request."),
+                                   actions_taken=[], end_state="unknown")
+
+    def _diagnostic_capture(self, empty, capture, args):
+        """Only an explicit new request inside an existing reviewed Mini session."""
+        if not isinstance(capture, dict) or set(capture) != {"request_id", "nodes", "rate", "mode"}:
+            raise ValueError("incomplete capture request")
+        key, nodes, mode = capture["request_id"], capture["nodes"], capture["mode"]
+        if not isinstance(key, str) or not 1 <= len(key) <= 80 or mode not in ("analog", "logic"):
+            raise ValueError("invalid capture request")
+        if key in self._diagnosis_receipts:
+            prior, receipt = self._diagnosis_receipts[key]
+            if prior != (capture, args, empty["target"], empty["symptom"]):
+                raise ValueError("request ID conflict")
+            return dict(deepcopy(receipt), historical=True, replayed=True, actions_taken=[])
+        clips(nodes, 2)
+        if mode == "logic" and len(nodes) == 2:
+            empty["next_step"] = "need_third_approved_logic_probe"
+        elif (mode == "logic") != (len(nodes) == 3) or (args["i2c"] and
+                (mode != "logic" or not set(args["i2c"]) <= set(nodes))):
+            raise ValueError("mode and probe mismatch")
+        else:
+            _check_capture(nodes, capture["rate"], 1, False)
+            if not (self._mini and self._client and self._control and not self._lost
+                    and not self._client.halted and not self._control.blocked
+                    and not self._stop.is_set() and not self._closed and not self._guard.pending
+                    and self._guard.running_until and self._guard.clock() < self._guard.running_until
+                    and all(mode in self._guard.scopes.get(n, ()) for n in nodes)):
+                empty["next_step"] = "need_existing_probe_approval"
+            elif len(self._diagnosis_receipts) >= 128:
+                empty["next_step"] = "diagnostic_request_limit"
+            else:
+                # Reserve the ID before calling the existing bounded capture path. No retry.
+                fallback = dict(empty, ok=False, next_step="check_previous_receipt")
+                entry = deepcopy((capture, args, empty["target"], empty["symptom"]))
+                self._diagnosis_receipts[key] = entry, fallback
+                result = self.capture_signals(nodes, capture["rate"])
+                if not result["ok"] or self._lost or "capture_id" not in result:
+                    receipt = dict(empty, **result)
+                    receipt.update(ok=False, operation="diagnose", actions_taken=["capture_requested"],
+                                   end_state="unknown", next_step="check_capture_and_stop_receipt")
+                else:
+                    receipt = self.diagnose(empty["symptom"], empty["target"],
+                                            capture_id=result["capture_id"], **args)
+                    receipt.update(actions_taken=["passive_capture"], capture_id=result["capture_id"])
+                self._diagnosis_receipts[key] = entry, deepcopy(receipt)
+                return receipt
+        empty["quality"]["missing"] = [empty["next_step"]]
+        return empty
+
+    def _capture_event(self, event, **fields):
+        """Optional local timing sink. No hardware or user data."""
+
     def capture_signals(self, nodes: list[str], rate: int, frames: int = 1,
                         raw: bool = False) -> dict[str, Any]:
         """Two simultaneous analog inputs or a three-line rising-edge snapshot."""
         def check():
-            _check_capture(nodes,rate,frames,raw)
+            _check_capture(nodes, rate, frames, raw)
         if (self._mini or self._auto and not self._client) and (failure:=self._preflight("capture_signals",check)):
             return failure
         def run():
@@ -694,17 +947,27 @@ class AgentSession:
                 from ..host.revc import capture
                 check()
                 self._guard.probe(nodes,"analog" if analog else "logic")
-                data = capture(self._rev_c(), [clip["flip"] for clip in clips], rate, raw,
-                               boundary=self._boundary)
+                started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                data = capture(self._rev_c(), [clip["flip"] for clip in clips], rate, True,
+                               boundary=self._boundary, trace=self._capture_event)
                 self._guard.probe_done()
-                return dict(ok=True, operation="capture_signals", nodes=nodes, **data)
+                until = self._guard.running_until
+                expiry = time.time() + (until - self._guard.clock()) if until is not None else None
+                data["evidence"] = dict(self._evidence_context(), time=started, load=None, power_mv=None,
+                                        expires_at=expiry)
+                capture_id = secrets.token_hex(16)
+                self._records[capture_id] = deepcopy(dict(nodes=nodes, **data))
+                if len(self._records) > 20:
+                    self._records.pop(next(iter(self._records)))
+                if not raw:
+                    del data["data_base64"], data["format"]
+                return dict(ok=True, operation="capture_signals", nodes=nodes, capture_id=capture_id, **data)
+            bursts.check(bursts.LEGACY, len(nodes), rate, frames)
             if analog:
-                if rate not in RATES or not 1 <= frames <= 32:
-                    raise HostError("BAD_ARG", f"ADC rates {RATES}, 1..32 frames")
                 if self._clip_nets():
                     raise HostError("MATRIX_BUSY", "ADC requires an empty matrix; routes unchanged")
-            elif len(set(nodes)) != 3 or not 100000 <= rate <= 6400000 or frames != 1:
-                raise HostError("BAD_ARG", "logic requires 3 distinct clips, 100000..6400000 Hz, one frame")
+            elif len(set(nodes)) != 3:
+                raise HostError("BAD_ARG", bursts.describe(bursts.LEGACY))
             if (self._profile.wire_board != "mini" or not isinstance(self._transport, SerialTransport)
                     or self._lease_ms < 4000):
                 raise HostError("UNSUPPORTED", "requires serial Mini rev B and lease >= 4000 ms")
@@ -812,6 +1075,7 @@ class AgentSession:
     def all_open(self) -> dict[str, Any]:
         if self._mini or self._client is None:
             if self._mini and self._client is not None:
+                self._requested_end.set()
                 self._stop.set()
             with self._lock:
                 if not self._client:
@@ -936,9 +1200,8 @@ def _voltage_reading(node: str, window_ms: int, nets: dict[str, str],
 
 def _check_capture(nodes,rate,frames,raw):
     clips(nodes,2)
-    require(type(raw) is bool and type(frames) is int and frames==1 and type(rate) is int and
-            (len(nodes)==2 and 64000<=rate<=320000 or len(nodes)==3 and 100000<=rate<=3200000),
-            "BAD_ARG","Choose a single supported two- or three-channel capture.")
+    require(type(raw) is bool, "BAD_ARG", "raw must be a boolean")
+    bursts.check(bursts.MINI, len(nodes), rate, frames)
 
 
 def _check_scan(nodes,quick):

@@ -137,13 +137,13 @@ def _read_pipe(bridge):
             result = dict(value=bridge.run(msg["method"],msg.get("args",{})))
         except HostError as exc:
             messages = {
-                "PORT_BUSY":"Mini 正在使用中，请稍后重试",
+                "PORT_BUSY":"其他会话正在使用 Mini",
                 "BOARD_MISMATCH":"请连接 JumperFree Mini",
                 "DEVICE_NOT_FOUND":"未找到 Mini，请检查数据线",
                 "AMBIGUOUS":"请只连接一台 Mini",
                 "DEVICE_FAULT":"已暂停，请先检查设备",
             }
-            result = dict(error=messages.get(exc.code,"无法连接，请稍后重试"))
+            result = dict(error=messages.get(exc.code,"无法连接，请稍后重试"),code=exc.code)
         except Exception:
             messages = {
                 "environment":"启动失败，请重新打开 Studio",

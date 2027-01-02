@@ -19,6 +19,7 @@ import sys
 from typing import IO, Sequence
 
 from .. import __version__
+from ..host import bursts
 from . import tools
 from .session import LEASE_MS, AgentSession, open_session
 from .tools import INSTRUCTIONS, TOOL_SCHEMAS
@@ -62,8 +63,14 @@ class McpServer:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         if method == "tools/list":
+            # Stay local even in auto-discovery mode. Never mutate another session's tools.
+            listed = TOOL_SCHEMAS.copy()
+            if not self._session._mini and (self._session._profile or self._session._expected_board):
+                listed["capture_signals"] = dict(name="capture_signals",
+                                                 description=bursts.describe(bursts.LEGACY),
+                                                 inputSchema=bursts.schema(bursts.LEGACY))
             return {"jsonrpc": "2.0", "id": msg_id,
-                    "result": {"tools": list(TOOL_SCHEMAS.values())}}
+                    "result": {"tools": list(listed.values())}}
         if method == "tools/call":
             return self._call(msg_id, params)
         return _error(msg_id, -32601, f"method not found: {method}")

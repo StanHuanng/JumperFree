@@ -1,6 +1,6 @@
 const $ = s=>document.querySelector(s)
 const page = $('#page'), modal = $('dialog'), pipe = window.chrome?.webview
-const names={device:'设备',lights:'灯光',library:'器件库'}
+const names={device:'我的 Mini',lights:'灯光',library:'器件库'}
 const clients=['Codex','Claude Code','Cursor','其他 MCP 客户端']
 const displayClient=c=>c===clients[3]?'其他应用':c
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -8,6 +8,12 @@ const pending=new Map()
 let seq=0,view='device',busy=false,pollBusy=false,connecting=false,toastId
 let env,setup,board,ports=[],client,register,phase='check',replay=false,issue=''
 let light,syncing=false,applying=false,syncError='',lightRev=0,lightTimer,localCards=[]
+let releaseWarning='',sessionStatus='',anotherSession=false
+function setSessionStatus(text){
+ sessionStatus=text
+ if(anotherSession){issue='';anotherSession=false}
+ if(phase==='home'&&view==='device')dashboard()
+}
 const esc = v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const action=(id,label,kind='',ic='')=>`<button class="${kind}" data-a="${id}">${ic?icon(ic,16):''}${label}</button>`
 const ib=(id,ic,title)=>`<button class="icon" title="${title}" aria-label="${title}" data-a="${id}">${icon(ic)}</button>`
@@ -16,14 +22,20 @@ function request(method,args={}) {
  return new Promise((resolve,reject)=>{
   const id=++seq
   const timer=setTimeout(()=>{pending.delete(id);reject(Error('请重新打开 Studio'))},18000)
-  pending.set(id, response=>{clearTimeout(timer);pending.delete(id);response.error?reject(Error(response.error)):resolve(response.value)})
+  pending.set(id, response=>{clearTimeout(timer);pending.delete(id);response.error?reject(Object.assign(Error(response.error),{code:response.code})):resolve(response.value)})
   pipe.postMessage(JSON.stringify({id,method,args}).replace(/[^\x00-\x7f]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0')))
  })
 }
 pipe?.addEventListener('message',e=>pending.get(e.data.id)?.(e.data))
+function clearToast(){
+ clearTimeout(toastId)
+ const node=$('#toast')
+ node.classList.remove('on')
+ node.textContent=''
+}
 function toast(message){
  const node=$('#toast');node.textContent=message;node.classList.add('on')
- clearTimeout(toastId);toastId=setTimeout(()=>node.classList.remove('on'),3200)
+ clearTimeout(toastId);toastId=setTimeout(clearToast,3200)
 }
 function dialog(title,body){
  modal.innerHTML=`<div class="flex"><h2>${title}</h2>${ib('close','close','关闭')}</div>`+body+'<div role="alert" id="error"></div>'
@@ -56,7 +68,7 @@ function shell(){
  const from=$('nav button[aria-current]')?.getBoundingClientRect()
  document.body.classList.toggle('wizard',phase!=='home')
  $('nav').innerHTML=Object.entries(names).map(([id,label])=>
-  `<button data-a="go-${id}" ${id===view?'aria-current="page"':''}>${icon(id,18)}${label}</button>`).join('')
+  `<button data-a="go-${id}" ${id===view?'aria-current="page"':''}>${label}</button>`).join('')
  moveSelection(from,$('nav button[aria-current]'))
  $('#menu').innerHTML=ib('settings','settings','设置')
 }
@@ -75,11 +87,12 @@ function wizard(n,art,title,controls='',notice=''){
  document.body.classList.add('wizard')
  page.innerHTML=`<section class="stage" data-stage="${n}">
  ${art?`<div class="artboard">${art}</div>`:''}
+ <div class="step-copy">
+ ${n>1&&!connecting?`<div class="step-count">第 ${n} 步 <i></i> 共 3 步</div>`:''}
  <h1 aria-live="polite">${esc(title)}</h1>
  ${notice?`<p ${issue?'role="alert"':''}>${esc(notice)}</p>`:''}
  ${controls?`<div class="step-actions">${controls}</div>`:''}
- <div class="pager" aria-label="第 ${n} 步，共三步">${[1,2,3].map(i=>`<i class="${n===i?'here':i<n?'past':''}"></i>`).join('')}</div>
- ${n>1&&!connecting?action('later',setup?'返回设备':'稍后设置','skip'):''}</section>`
+ ${n>1&&!connecting?action('later',setup?'返回设备':'稍后设置','skip'):''}</div></section>`
 }
 function agentChoices(){
  return '<div class="choose">'+clients.map((c,i)=>{
@@ -89,35 +102,37 @@ function agentChoices(){
 }
 function device(){
  if(view!=='device')return
- if(phase==='check')return wizard(1,loadingMark(),issue||'检查运行环境',issue?action('retry','重试','primary','refresh'):'')
+ if(phase==='check')return wizard(1,loadingMark(),issue||'正在检查电脑环境',issue?action('retry','重试','primary','refresh'):'')
  if(phase==='connect'){
   const blocked=board&&!board.ready
-  return wizard(2,drawing({cable:true}),connecting?'正在连接':blocked?'已暂停连接':'连接你的 Mini',
-   connecting?'':action('connect',issue||blocked?'重新检测':'一键检测','primary','usb'),
-   issue||(blocked?'请先检查设备':connecting?'':'请保持插孔为空'))
+  return wizard(2,drawing({cable:true}),connecting?'正在寻找 Mini…':blocked?'已暂停连接':'用 USB 线接上 Mini',
+   connecting?'':action('connect',issue||blocked?'重新检测':'检测并连接','primary','usb'),
+   issue||(blocked?'请先检查设备':connecting?'':'请先确认 Mini 的插孔都是空的。'))
  }
- if(phase==='agent')return wizard(3,'','接入 Agent',agentChoices())
- if(phase==='matched')return wizard(3,'<div class="success">'+icon('check',44)+'</div>',displayClient(client)+' 已接入')
+ if(phase==='agent')return wizard(3,'','选择你的 AI 助手',agentChoices(),'以后在它的对话里说出你想做的事。')
+ if(phase==='matched')return wizard(3,'<div class="success">'+icon('approved',50)+'</div>',displayClient(client)+' 已接入')
  dashboard()
 }
 function dashboard(){
  shell()
  const ready=board?.ready
- const label=connecting?'正在连接':syncing?'灯光同步中':issue||(ready?'已连接':board?'请先检查设备':ports.length?'待连接':'未连接')
- const connected=ready&&!issue&&!connecting
- const state=connected?'good':issue||board?.locked?'warn':''
+ const own=!!$('#experimentStatus')
+ const label=releaseWarning||sessionStatus||(connecting?'正在连接':syncing?'灯光同步中':issue||(ready?'已连接':board?'请先检查设备':ports.length?'待连接':'未连接'))
+ const connected=ready&&!issue&&!connecting&&!releaseWarning&&!own
+ const state=own||connected?'good':issue||board?.locked?'warn':''
  const linked=setup&&(!board||sameDevice(setup,board))
- const agentLabel=linked?displayClient(setup.client):'接入 Agent'
+ const agentLabel=linked?displayClient(setup.client):'选择 AI 助手'
  page.innerHTML=`<section class="home">
  <div class="artboard">${drawing({live:syncing,cable:!ready&&!board&&!ports.length})}</div>
- <h1>JumperFree Mini</h1>
- <div class="status ${state}" role="status"><i></i>${esc(label)}
+ <div class="device-info"><h1>JumperFree Mini</h1>
+ <div class="status ${releaseWarning?'warn':state}" role="status"><i></i>${esc(label)}
  ${connected&&!syncing?ib('connect','refresh','重新检测'):''}</div>
  <div class="dock">
- ${!connected&&!connecting?action('connect',board||issue?'重新检测':'一键检测','primary','usb'):''}
- ${connected?`<button data-a="agent" class="app-link">${linked?agentMark(clients.indexOf(setup.client)):icon('agent',20)}${esc(agentLabel)}${icon('next',16)}</button>
- <span class="divider"></span>
- ${syncing?action('stop','停止同步','shortcut','power'):`<button data-a="go-lights" class="shortcut"><span class="samples" aria-hidden="true"><i></i><i></i><i></i></span>调节灯光${icon('next',16)}</button>`}`:''}</div>
+ ${!own&&!releaseWarning&&!connected&&!connecting?action('connect',board||issue||sessionStatus?'重新检测':'一键检测','primary','usb'):''}
+ ${connected?`<button data-a="agent" class="app-link">${linked?'AI 助手<small>'+esc(agentLabel)+'</small>':agentLabel}${icon('next',16)}</button>
+ ${linked&&!syncing?`<button data-a="first" class="shortcut">试着点亮两盏灯${icon('next',16)}</button>`:''}
+ ${syncing?action('stop','停止同步','shortcut','power'):`<button data-a="go-lights" class="shortcut">设置开机灯光${icon('next',16)}</button>`}`:''}</div>
+ </div>
  </section>`
  if(syncing)paint()
 }
@@ -136,7 +151,7 @@ async function begin(force=false){
   setup=env.setup
   ports=await request('ports')
   phase=force||!setup?'connect':'home'
-  if(!$('#presentation').open&&phase==='home'&&ports.length===1&&sameDevice(setup,ports[0]))return detect()
+  if(!$('#presentation').open&&!$('#experimentStatus')&&phase==='home'&&ports.length===1&&sameDevice(setup,ports[0]))return detect()
  }catch(e){issue=e.message}
  device()
 }
@@ -156,6 +171,7 @@ async function poll(){
   }
   if(JSON.stringify(data)===JSON.stringify(ports))return
   ports=data
+  if(!$('#experimentStatus'))sessionStatus=''
   if(board&&!present(board)){
    board=null;register=null;syncing=false;issue=syncError=''
    if(modal.open&&$('#hardware'))modal.close()
@@ -170,9 +186,11 @@ function refresh(){
  if(view==='device')device()
 }
 async function detect(){
+ if(releaseWarning)return toast(releaseWarning)
+ if($('#experimentStatus'))return toast('请先结束当前实验')
  if(connecting||syncing||applying)return
  const guided=phase==='connect'||phase==='agent'
- connecting=true;issue=syncError='';register=null;board=null;modal.close()
+ connecting=true;issue=syncError=sessionStatus='';anotherSession=false;register=null;board=null;modal.close()
  refresh()
  try{
   const [report]=await Promise.all([request('identify'),sleep(guided?500:220)])
@@ -182,21 +200,26 @@ async function detect(){
   if(setup&&(!sameDevice(setup,board)||(board.ready&&clients.slice(0,3).includes(setup.client)&&!board.clients.includes(setup.client))))setup=null
   if(board.locked)issue='设备保护已开启，请暂停使用'
   if(board.ready&&guided)phase='agent'
- }catch(e){issue=e.message}
+ }catch(e){
+  anotherSession=e.code==='PORT_BUSY'
+  issue=anotherSession&&sessionStatus?'':e.message
+ }
  finally{connecting=false;refresh()}
 }
 const starter='请帮我的 JumperFree Mini 完成第一次亮灯。先确认插孔为空，再点亮 A3 和 B5，在 Studio 显示板图，告诉我位置和颜色，等我确认后再熄灯。不要接线或供电。'
 function firstLight(restart=false){
  if(!setup)return agent()
  const name=displayClient(setup.client)
- const tip=restart?`重新打开 ${name}，在新对话中发送`:`在 ${name} 的新对话中发送`
- dialog('第一次亮灯',`<div id="hardware"></div><p>${esc(tip)}</p>
- <div class="first-light">${esc(starter)}</div>
+ const tip=restart?'重新打开 '+name:'打开 '+name
+ dialog('试着点亮两盏灯',`<div id="hardware" class="first-light">
+  <div class="prompt-art">${icon('lights',42)}<i></i>${agentMark(clients.indexOf(setup.client))}</div>
+  <p>复制后，${esc(tip)}，粘贴到新对话。</p>
+  <details><summary>只亮灯，不接线，不供电 ${icon('down',15)}</summary><p>${esc(starter)}</p></details></div>
  <div class="end">${action('close','稍后','ghost')}${action('starter','复制给 '+esc(name),'primary','copy')}</div>`)
 }
 function settings(){
  dialog('设置',`<div class="choose">
- <button data-a="agent">${icon('agent')}<span>Agent</span><small>${esc(displayClient(setup?.client)||'未接入')}</small>${icon('next',16)}</button>
+ <button data-a="agent">${icon('agent')}<span>AI 助手</span><small>${esc(displayClient(setup?.client)||'未接入')}</small>${icon('next',16)}</button>
  ${setup?'<button data-a="first">'+icon('sun')+'<span>第一次亮灯</span>'+icon('next',16)+'</button>':''}
  <button data-a="guide">${icon('refresh')}<span>重新体验首次设置</span>${icon('next',16)}</button></div>`)
 }
@@ -205,7 +228,7 @@ async function agent(){
   await detect()
   if(!board?.ready){if(view==='library')toast(issue||'请先连接 Mini');return}
  }
- dialog('选择 Agent','<div id="hardware"></div>'+agentChoices())
+ dialog('选择 AI 助手','<div id="hardware"></div>'+agentChoices())
 }
 async function preview(i){
  client=clients[i]
@@ -246,7 +269,7 @@ const parts={
  sound:['蜂鸣器','发出提示音']
 }
 function library(){
- page.innerHTML=`<section class="collection"><label class="search">${icon('search')}<input type="search" placeholder="搜索器件" aria-label="搜索器件" id="filter"></label>
+ page.innerHTML=`<section class="collection"><div class="library-head"><h1>器件库</h1><label class="search">${icon('search',20)}<input type="search" placeholder="找器件或用途" aria-label="搜索器件" id="filter"></label></div>
  <div class="grid"></div></section>`
  $('#filter').oninput=renderCards;renderCards()
 }
@@ -254,12 +277,13 @@ function renderCards(){
  const q=$('#filter').value.toLowerCase().trim()
  $('.grid').innerHTML=localCards.map((c,i)=>{
   const name=c.source==='example'?parts[c.kind]?.[0]||c.name:c.name
-  if(!(name+c.name).toLowerCase().includes(q))return ''
+  const use=c.source==='example'?parts[c.kind]?.[1]:''
+  if(!(name+c.name+(use||'')).toLowerCase().includes(q))return ''
   const similar=localCards.filter(other=>other.name===c.name&&other.pin_slots)
   const variant=c.pin_slots&&similar.length>1?'<div class="card-labels">'+c.pin_slots.map((p,j)=>
    '<span class="'+(similar.some(x=>x.pin_slots[j]?.label!==p.label)?'diff':'')+'">'+esc(p.label??'—')+'</span>').join('')+'</div>':''
   const flag=c.source==='personal'?'<i class="saved-card" title="个人器件">'+icon('bookmark',16)+'</i>':c.draft?'<small>草稿</small>':''
-  return `<button data-a="card-${i}" class="card">${flag}${chipArt(c.kind,c.count,cardModel(c,c.count))}<span>${esc(name)}</span>${variant}</button>`
+  return `<button data-a="card-${i}" class="card">${flag}${chipArt(c.kind,c.count,cardModel(c,c.count))}<span>${esc(name)}</span>${use?'<small>'+esc(use)+'</small>':''}${variant}</button>`
  }).join('')||'<p>没有找到器件</p>'
 }
 async function card(i){
@@ -272,7 +296,7 @@ async function card(i){
  dialog(esc(c.name),`<div class="part">${chipArt(c.kind,c.count,cardModel(c,c.count))}</div>
  <p class="card-meta">${esc(desc||'器件')} · ${c.count} 针</p>
  ${rows.map(a=>'<div class="card-labels">'+a.map(v=>'<span>'+esc(v??'—')+'</span>').join('')+'</div>').join('')}
- <div class="end">${action('export-'+i,'复制给 Agent','secondary','copy')}</div>`)
+ <div class="end">${action('export-'+i,'复制给 AI 助手','secondary','copy')}</div>`)
 }
 async function refreshParts(){
  if(window.studioViewer||view!=='library')return
@@ -286,7 +310,7 @@ function lights(){
  page.innerHTML=`<section class="light-layout"><div class="display">
  <div class="artboard">${drawing({live:true})}</div>
  <div class="status" id="lightState" role="status"></div></div>
- <div class="panel"><div class="fx" role="group" aria-label="灯效">${picker}</div>
+ <div class="panel"><h2>选择灯效</h2><div class="fx" role="group" aria-label="灯效">${picker}</div>
  <fieldset ${light.effect==='off'?'disabled':''}>
  <div class="swatches">${Object.entries(colors).map(([c,n])=>`<button aria-label="${n}" aria-pressed="${light.color===c}" style="background:${c}" data-a="color-${c}"></button>`).join('')}
  <label class="palette" title="自定义颜色"><input aria-label="自定义颜色" type="color" value="${esc(light.color)}">${icon('plus',16)}</label></div>
@@ -312,12 +336,12 @@ function syncLabels(){
  const stored=off?'开机灯光已关闭':'已设为开机灯光'
  const label=connecting?'正在连接':errorText||(saved?(syncing?'同步中 · ':'')+stored:
   syncing?(board.canSave?'同步中 · 正在保存':'同步中'):'预览')
- const button=board?.canSave?(off?'关闭开机灯光':saved?'开始同步':'同步为开机灯光'):'仅实时同步'
+ const button=board?.canSave?(off?'关闭开机灯光':saved?'开始同步':'设为开机灯光'):'仅同步这一次'
  const state=$('#lightState')
  state.className='status '+(errorText?'warn':syncing||saved?'good':'')
  state.innerHTML='<i></i>'+esc(label)
  $('#syncline').innerHTML=syncing?action('stop','停止同步','secondary','power'):
-  !available?action('connect','一键检测','primary','usb'):action('start',button,'primary','arrow')
+  !available?action('connect','检测并连接','primary','usb'):action('start',button,'primary','lights')
  $('#syncline button').disabled=connecting||applying||(!syncing&&available&&off&&(!board.canSave||saved))
 }
 function paint(){
@@ -336,6 +360,8 @@ function changed(){
  if(!applying)lightTimer=setTimeout(()=>applyLight(false),100)
 }
 async function applyLight(start){
+ if(start&&releaseWarning)return toast(releaseWarning)
+ if(start&&$('#experimentStatus'))return toast('请先结束当前实验')
  clearTimeout(lightTimer);lightTimer=null
  if(applying)return
  const rev=lightRev

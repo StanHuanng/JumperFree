@@ -18,7 +18,8 @@ def require(ok, code, message, **details):
 
 def ordinary(label):
     words = re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]+",label)
-    require(not any(POWER.fullmatch(w) for w in words), "POWER_FORBIDDEN",
+    require(label.strip().upper() not in {"+","-","V+","V-","PWR","0V","地","正极","负极"} and
+            not any(POWER.fullmatch(w) for w in words), "POWER_FORBIDDEN",
             "Use ordinary signal pins only. Do not switch supply or return paths.")
 
 
@@ -45,6 +46,7 @@ class Pin:
         require(isinstance(name,str) and name.isprintable() and 0 < len(name.strip()) <= 40,
                 "PIN_UNKNOWN","Enter the actual pin name.")
         ordinary(name)
+        require(name.strip().upper() not in ("NC","N/C","DNC"),"PIN_UNKNOWN","Check the physical signal pin.")
         require(role not in ("power","ground"),"POWER_FORBIDDEN","Select a signal pin.")
         require(role in ("input","high_z","push_pull","open_drain"),"PIN_UNKNOWN","Check the pin role.")
         require(type(value["mv"]) is int and value["mv"] in (1800,2500,3300),

@@ -207,8 +207,15 @@ class Tests(unittest.TestCase):
         with host.StudioSession(lambda:self.fail("opened hardware"),board="mini-revc",heartbeat_s=None) as session:
             session.passive_device=("configured","selected")
             with patch.object(hardware,"identify",return_value={"ready":True}) as snapshot:
-                self.assertTrue(host.passive(session)["ready"])
+                observed=host.passive(session)
+                self.assertTrue(observed["ready"])
+                self.assertIsNone(observed["protection"]["policy"])
                 snapshot.assert_called_once_with("configured","selected")
+            protection={"stage":"locked","first_reason":"peak","external_ma":None}
+            with patch.object(hardware,"identify",return_value={"ready":False,"power":{"protection":protection}}):
+                observed=host.passive(session)
+                self.assertFalse(observed["ready"])
+                self.assertEqual(observed["protection"],protection)
             self.assertIsNone(session.device)
             self.assertFalse(session.get_state()["state_known"])
 
@@ -278,6 +285,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(sent[-1]["data"]["source"],"layout")
         self.assertFalse(v.call("close_view",view_id=key)["ok"])
 
+    def test_close_is_scoped_and_repeatable(self):
+        sent=[]
+        v=presentation.Views(sent.append)
+        first=v.call("show_board")["view_id"]
+        self.assertTrue(v.call("close_view",view_id=first)["ok"])
+        second=v.call("show_board")["view_id"]
+        self.assertTrue(v.call("close_view",view_id=first)["already_closed"])
+        self.assertEqual(len(sent),3)
+        self.assertEqual(v.active[0],second)
+        self.assertFalse(v.call("update_view",view_id=first)["ok"])
+        self.assertFalse(v.call("close_view",view_id="unknown")["ok"])
+
+    def test_close_only_tolerates_absent_or_stale_window(self):
+        import sys
+        with (patch.object(sys,"frozen",True,create=True),patch.object(Path,"is_file",return_value=True),
+              patch.object(presentation.subprocess,"CREATE_NO_WINDOW",0,create=True),
+              patch.object(presentation.subprocess,"run") as run,
+              patch.object(presentation.subprocess,"Popen") as launch):
+            for status in (2,3):
+                run.return_value.returncode=status
+                presentation.send({"op":"close"})
+                with self.assertRaises(ValueError):
+                    presentation.send({"op":"update"})
+            for status in (4,5):
+                run.return_value.returncode=status
+                with self.assertRaises(ValueError):
+                    presentation.send({"op":"close"})
+            launch.assert_not_called()
+
     def test_display_failure_does_not_repeat_guidance(self):
         import host
         h=SimpleNamespace(_lost=None,views=presentation.Views(lambda msg: None))
@@ -294,6 +330,56 @@ class Tests(unittest.TestCase):
         self.assertFalse(r["studio_updated"])
         self.assertEqual(calls,[1])
 
+    def test_one_shot_review_is_local_and_closes_for_its_own_receipt(self):
+        import host
+        with patch.object(storage, "FOLDER", self.root), patch.object(hardware, "ports") as ports, \
+                host.StudioSession(lambda: self.fail("opened port"), board="mini-revc") as session:
+            self.assertEqual(session.active.cards,{"example_oled": (60,61)})
+            sent=[]
+            session.views.deliver=sent.append
+            card=dict(ticket="f"*32,nodes=["A2","B3"],led=None,
+                      task=dict(request_id="one",action="i2c",address=60))
+            with patch.object(presentation,"review_channel"):
+                session.views.present_review(session,card)
+            for r in [dict(request_id="one",approval="pending"),dict(request_id="other"),
+                      dict(request_id="one",historical=True)]:
+                session.views.observe("run_diagnostic",dict(ok=True,**r))
+            self.assertEqual(len(sent),1)
+            session.views.observe("run_diagnostic",dict(ok=True,request_id="one",response="ack"))
+            self.assertEqual(sent[-1]["op"],"close")
+            self.assertIsNone(session.views.review_key)
+            ports.assert_not_called()
+
+    def test_diagnose_exact_history_without_view_or_port(self):
+        import host
+        import zlib
+        raw = struct.pack("<512H", *([1, 0]*256))
+        record = dict(mode="logic", nodes=["A1", "B2", "A3"], sample_hz=3200000,
+                      requested_hz=3200000, ticks=20, frames=1, samples=512, evidence=dict(boot="a"),
+                      vdda_mv=3300, crc32=zlib.crc32(raw), data_base64=base64.b64encode(raw).decode())
+        with patch.object(storage, "FOLDER", self.root), patch.object(hardware, "ports") as ports, \
+                host.StudioSession(lambda: self.fail("opened port"), board="mini-revc") as session:
+            capture_id = storage.save_trace(record)
+            legacy = storage.save_trace(dict(mode="logic", nodes=["A1", "B2", "B3"],
+                                              sample_hz=100000, data_base64=base64.b64encode(bytes(1024)).decode()))
+            with patch.object(session.views, "observe") as ui:
+                def diagnose(key):
+                    return host._public_call("diagnose", lambda s, **kw: s.diagnose(**kw), session,
+                                             symptom="flat line", target="A1", capture_id=key)
+                out = diagnose(capture_id)
+                self.assertEqual(out["observations"]["channels"][0]["edges"], 511)
+                self.assertEqual(out["evidence"]["boot"], "a")
+                self.assertEqual(out["evidence_refs"], [capture_id])
+                self.assertIsNone(diagnose(legacy)["evidence"]["boot"])
+                self.assertEqual(diagnose("../other")["next_step"], "capture_unavailable")
+                path = self.root/"scope"/(capture_id+".json")
+                trace = json.loads(path.read_text(encoding="utf-8"))
+                trace["burst"]["crc32"] ^= 1
+                storage.save(path, trace)
+                self.assertFalse(diagnose(capture_id)["ok"])
+                ui.assert_not_called()
+                ports.assert_not_called()
+
     def test_display_exact_capture(self):
         sent=[]
         v=presentation.Views(sent.append)
@@ -302,6 +388,9 @@ class Tests(unittest.TestCase):
                 data_base64=base64.b64encode(struct.pack("<512H",*([x]*512))))) for x in (1,4)]
             meta=v.call("list_captures")["captures"]
             self.assertEqual([r["capture_id"] for r in meta],[b,a])
+            self.assertTrue(meta[0]["historical"])
+            self.assertIsNone(meta[0]["observed_at"])
+            self.assertEqual(meta[0]["source"],"saved")
             self.assertNotIn("channels",meta[0])
             for invalid in ("../"+a, "0"*20+"-"+"0"*20, None):
                 self.assertFalse(v.call("show_waveform",capture_id=invalid)["ok"])
@@ -330,6 +419,12 @@ class Tests(unittest.TestCase):
             self.assertFalse(v.call("show_waveform",**kw)["ok"])
         self.assertEqual(sent,[])
         self.assertEqual(v.call("show_waveform",data=data)["source"],"provided")
+        self.assertFalse(v.call("show_waveform",data=dict(data,origin="current"))["ok"])
+        self.assertFalse(v.call("show_waveform",data=dict(data,origin="archive"))["ok"])
+        self.assertTrue(v.call("show_waveform",data=dict(data,origin="archive",time="2027-01-02T12:34:56"))["ok"])
+        self.assertEqual(sent[-1]["data"]["origin"],"archive")
+        self.assertTrue(v.call("show_waveform",data=dict(data,origin="example"))["ok"])
+        self.assertEqual(sent[-1]["data"]["origin"],"example")
 
     def test_traces(self):
         with patch.object(storage,"FOLDER",self.root):

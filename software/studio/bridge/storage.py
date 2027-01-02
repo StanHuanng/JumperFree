@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from jumperfree.host import revc
 from settings import FOLDER, write_file
 
 
@@ -48,6 +49,13 @@ def save_card(name, interface, pins, notes="", supply=""):
     return dict(ok=True, card=card)
 
 
+def probe_cards():
+    # A draft or an Agent-supplied address can never add an allowed transaction.
+    return [dict(card,card_id="example_"+card["kind"])
+            for card in read(Path(__file__).with_name("library.json"), [])
+            if "probe" in card]
+
+
 def cards():
     personal, drafts = {}, []
     for path in sorted((FOLDER/"cards").glob("*.json"), reverse=True):
@@ -77,12 +85,23 @@ def card_detail(card_id):
     raise ValueError("没有找到器件卡。")
 
 
-def variant(name, model, slots):
+def variant(name, model, slots, *, geometry=None, evidence=(), origin=None):
     # The reusable identity excludes the current board placement and all approvals.
     doc = dict(name=name, model=model, reference="front_pins_down", pin_slots=slots)
+    if geometry:
+        doc["geometry"]=geometry
+    if evidence:
+        doc["constraints"]=list(evidence)
+    if origin:
+        doc["reference_source"]=origin
     canonical=json.dumps(doc,sort_keys=True,ensure_ascii=False,separators=(",",":"))
     key="part_"+hashlib.sha256(canonical.encode()).hexdigest()[:32]
     doc.update(card_id=key,source="personal",kind=model["kind"],draft=False)
+    doc["field_sources"]={p["id"]:("unknown" if not p["label"] and not p.get("empty")
+                                      else "selected" if origin else "local_entry") for p in slots}
+    doc["unknown_slots"]=[k for k,v in doc["field_sources"].items() if v=="unknown"]
+    doc["field_sources"].update(model="local_selection",geometry="candidate" if geometry else "unknown",
+                                constraints="candidate" if evidence else "unknown")
     labels=[p["label"] for p in slots]
     if all(labels):
         doc["pins"]=labels
@@ -116,15 +135,20 @@ def lights(value=None):
 
 def save_trace(result):
     words = struct.unpack("<512H",base64.b64decode(result["data_base64"],validate=True))
-    if result["mode"] == "analog":
-        vdda = result["vdda_mv"]
-        channels = [[round((v/4095-0.5592)*vdda/0.2516) for v in words[i::2]] for i in range(2)]
-    else:
-        channels = [[(v>>i)&1 for v in words] for i in range(3)]
+    logic = result["mode"] == "logic"
+    channels = revc.channels(words, logic, result.get("vdda_mv"))
+    if not logic:
+        channels = [[round(x) for x in values] for values in channels]
     now = datetime.now()
     folder = FOLDER/"scope"
     record = dict(time=now.isoformat(timespec="milliseconds"), nodes=result["nodes"],
                   hz=result["sample_hz"], mode=result["mode"], channels=channels)
+    if "evidence" in result:
+        record["burst"] = {key: result[key] for key in (
+            "nodes", "mode", "frames", "sample_hz", "samples", "requested_hz", "ticks",
+            "vdda_mv", "data_base64", "crc32", "evidence")}
+    record.update(observed_at=result.get("observed_at"),state_ref=result.get("state_ref"),
+                  source=result.get("source","unknown"),saved_at=now.astimezone().isoformat(timespec="milliseconds"))
     path = unique_file(folder)
     save(path,record)
     for old in sorted(folder.glob("*.json"))[:-20]:

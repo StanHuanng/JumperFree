@@ -12,6 +12,40 @@ sealed partial class Studio : Form {
     readonly string folder = AppDomain.CurrentDomain.BaseDirectory;
     readonly WebView2 view = new WebView2();
     readonly Process bridge = new Process();
+    readonly bool audit = Environment.GetEnvironmentVariable("JF_STUDIO_AUDIT") == "1";
+    readonly string auditFile = Path.Combine(Environment.GetEnvironmentVariable("JF_STUDIO_AUDIT_DIR") ??
+        Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "JumperFree", "Studio", "acceptance"), Guid.NewGuid().ToString("N") + ".log");
+    int reviewNumber;
+
+    bool AuditMessage(string line) {
+        if (!line.StartsWith("@audit:", StringComparison.Ordinal)) return false;
+        if (!audit) return true;
+        string action = line.Substring(7), via = "system";
+        int dot = action.IndexOf('.');
+        if (dot > 0) {
+            via = action.Substring(0, dot);
+            switch (via) {
+                case "mouse": case "keyboard": case "pointer": case "indirect": case "program": break;
+                default: return true;
+            }
+            action = action.Substring(dot + 1);
+        }
+        switch (action) {
+            case "cancel": case "back": case "stop": case "dismiss": case "native-close":
+            case "missing": case "approve": case "check": case "uncheck": case "details":
+            case "escape": case "expired": case "minimize": case "maximize": case "restore": case "close":
+            case "focus": case "blur": case "focus-stop": case "focus-status": case "focus-submit": case "focus-cancel":
+                try {
+                    Directory.CreateDirectory(Path.GetDirectoryName(auditFile));
+                    File.AppendAllText(auditFile, DateTime.UtcNow.ToString("o") + " group=" + reviewNumber +
+                        " " + via + " " + action + Environment.NewLine);
+                } catch (IOException) {} catch (UnauthorizedAccessException) {}
+                break;
+        }
+        return true;
+    }
 
     Studio(bool displayOnly) {
         viewer = displayOnly;
@@ -63,10 +97,11 @@ sealed partial class Studio : Form {
             };
             core.NewWindowRequested += (s,a) => { a.Handled = true; };
             if (viewer) await core.AddScriptToExecuteOnDocumentCreatedAsync("window.studioViewer=true");
+            if (audit) await core.AddScriptToExecuteOnDocumentCreatedAsync("window.studioAudit=true");
             core.WebMessageReceived += (s,a) => {
                 if (a.Source != Home) return;
                 var line = a.TryGetWebMessageAsString();
-                if (WindowMessage(line) || PresentationMessage(line) || viewer || bridge.HasExited) return;
+                if (AuditMessage(line) || WindowMessage(line) || PresentationMessage(line) || viewer || bridge.HasExited) return;
                 if (line.Length < 2000000 && line.IndexOfAny(new char[]{'\r','\n'}) < 0)
                     bridge.StandardInput.WriteLine(line);
             };
