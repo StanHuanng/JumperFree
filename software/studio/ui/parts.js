@@ -89,13 +89,26 @@ function plotPart(svg,item){
 }
 function partsSheet(surface,d,dismiss){
  const get=s=>surface.querySelector(s),all=s=>[...surface.querySelectorAll(s)]
- const shortcuts=['GND','VCC','SDA','SCL','NC','+','-']
+ const shortcuts=['GND','VCC','SDA','SCL','TX','RX','NC','+','-']
+ const keyList=e=>{
+  const id=slotsOf(e.model)[e.index]
+  const related=e.cards.filter(c=>c.model?.rows===e.model.rows&&c.model.cols===e.model.cols)
+  const local=related.map(c=>c.pin_slots[e.index]?.label)
+  return [...new Set([...(e.item.suggestions?.[id]||[]),...local,...shortcuts].filter(Boolean))]
+ }
+ function remember(e){
+  e.undo.push({values:[...e.values],index:e.index})
+  if(e.undo.length>64)e.undo.shift()
+ }
  const fresh=()=>({anchor:'r1c1',clip:'',hole:null,pitch_mm:null,row_pitch_mm:null,clearance:false})
  const batch=d.items.map(item=>{
   const cards=(item.candidate_ids||[]).map(id=>d.cards[id])
   const model=item.model||cards[0]?.model||partModel(cards[0]?.kind||'custom',1,4)
-  return {item,cards,model,name:item.name,values:slotsOf(model).map(()=>null),angle:0,
-    choice:cards.length?'':'entered',index:0,previous:[],pos:fresh()}
+  const values=slotsOf(model).map(id=>item.empty_slots?.includes(id)?false:item.known_labels?.[id]??null)
+  const reuse=item.reuse_id&&cards[0]
+  return {item,cards,model,name:item.name,values,angle:0,undo:[],custom:null,selected:reuse,
+    choice:reuse?'selected':cards.length?'':'entered',locating:reuse&&item.need.includes('placement'),
+    index:Math.max(0,values.indexOf(null)),previous:[],pos:fresh()}
  })
  let at=0,ready=false,sending=false,done=false,preview=null
  const button=(action,label,cls='',disabled=false,hint='')=>`<button type="button" data-part="${action}" class="${cls}" ${disabled?'disabled':''}
@@ -106,21 +119,22 @@ function partsSheet(surface,d,dismiss){
  const note=msg=>get('#partsNote').textContent=msg
  const active=e=>['selected','entered'].includes(e.choice)
  const spec=e=>e.choice==='selected'?e.selected.model:e.model
- const labels=e=>e.choice==='selected'?e.selected.pin_slots?.map(p=>p.label):e.values
+ const labels=e=>e.choice==='selected'?e.selected.pin_slots?.map(p=>p.empty?false:p.label):e.values
  const canLocate=e=>active(e)&&spec(e)&&e.item.need.includes('placement')
  function options(e){
   const pins=e.cards.map(c=>c.pin_slots?.map(p=>p.label)??c.pins)
-  const cards=e.cards.map((c,i)=>{
+  const cards=e.cards.slice(0,e.more?8:2).map((c,i)=>{
    const summary=pins[i].map((x,j)=>`<span class="${pins.some(p=>p[j]!==x)?'diff':''}">${esc(x??'—')}</span>`).join('')
    const on=e.choice==='selected'&&e.selected===c
-   const source={personal:'个人',example:'示例',draft:'草稿'}[c.source]
+   const source={personal:'个人',example:'示例',draft:'草稿',candidate:'资料'}[c.source]
    return button('pick-'+i,`<span class="pick-mark">${on?icon('check',16):''}</span>
     <small>${source} · ${pins[i].length} 针</small>
     ${chipArt(c.kind,pins[i].length,cardModel(c,pins[i].length))}
-    <strong>${esc(c.name)}</strong><div class="card-labels">${summary}</div>`,'pick'+(on?' chosen':''))
+    <strong>${esc(c.reference_source||c.name)}</strong><div class="card-labels">${summary}</div>`,'pick'+(on?' chosen':''))
   }).join('')
   return `<div class="choices">${cards}</div>
-   ${button('own',icon('pencil',16)+(e.choice==='selected'&&e.selected.model?'修改脚名':'自己填'),'secondary')}
+   <div class="option-actions">${e.cards.length>2?button('more',e.more?'收起':'更多选项','secondary'):''}
+   ${button('own',icon('pencil',16)+(e.choice==='selected'&&e.selected.model?'只改不同处':'都不匹配'),'secondary')}</div>
    ${e.choice==='selected'&&!spec(e)&&e.item.need.includes('placement')?'<p>补齐脚位后可定位</p>':''}`
  }
  // DOM and keyboard order follow the view. Storage and answers always use slot order.
@@ -140,8 +154,11 @@ function partsSheet(surface,d,dismiss){
   const fields=order(e).map(i=>{
    const p=g.pins[i],[x,y]=turn(p.x,p.y+p.side*(vertical?48:32),e.angle)
    const style=m.cols>12?'':`left:${x+w/2}px;top:${y+h/2+offset}px`
-   return `<input class="pin-label" autocomplete="off" spellcheck="false" maxlength="40" style="${style}"
-    data-index="${i}" data-slot="${p.id}" aria-label="${p.id}" title="输入脚名，或粘贴整排" value="${esc(e.values[i])}">`
+   const text=e.values[i]===false?'空位':e.values[i]??''
+   const props=`class="pin-label" style="${style}" data-index="${i}" data-slot="${p.id}"
+     aria-label="${p.id} ${esc(text||'待选')}" title="${esc(text||'选择脚名')}" value="${esc(text)}"`
+   if(e.custom===i)return `<input ${props} autocomplete="off" spellcheck="false" maxlength="40" placeholder="脚名">`
+   return `<button type="button" ${props} data-part="slot-${i}">${esc(text)||'·'}</button>`
   }).join('')
   if(m.cols>12)return `<p>几何待核实</p><div class="many-pins" style="--cols:${vertical?m.rows:m.cols}">${fields}</div>`
   return `<div class="pin-stage" style="width:${w}px;height:${h}px;--label:${g.pitch-8}px">
@@ -150,18 +167,24 @@ function partsSheet(surface,d,dismiss){
  }
  function formatMenu(e){
   const {rows,cols}=e.model
+  if(e.item.missing_slot_ids)return '<span class="fixed-size">'+rows+' × '+cols+'</span>'
   const presets=[[1,4],[1,8],[2,4]].map(([r,c])=>toggle(`size-${r}-${c}`,r+' × '+c,r===rows&&c===cols)).join('')
   return `<details class="pin-spec"><summary title="调整脚位" aria-label="调整脚位">${icon('pins')}${rows} × ${cols}${icon('down',14)}</summary>
    <div class="spec-menu"><div class="sizes">${presets}</div><div class="custom-size">
     <select id="rows" aria-label="排数"><option value="1">单排</option><option value="2" ${rows===2?'selected':''}>双排</option></select>
     <label><input id="cols" aria-label="每排针数" type="number" min="1" max="64" value="${cols}"> 针</label>${tool('set','check','应用规格')}</div></div></details>`
  }
+ function keypad(e){
+  const keys=keyList(e).map((k,i)=>button('key-'+i,esc(k))).join('')
+  return keys+'<i></i>'+button('empty','空位')+button('other','自定义')+
+    tool('blank','skip','未知，跳过')+tool('undo','undo','撤销',!e.undo.length)
+ }
  function editor(e){
-  const keys=shortcuts.map((k,i)=>button('key-'+i,k)).join('')
   const old=e.previous.map((v,i)=>v?button('old-'+i,esc(v)):'').join('')
   return `<div class="pin-box">${diagram(e)}</div>
    <div class="part-inputs">
-    <div class="keys">${keys}<i></i>${tool('other','pencil','输入其他脚名')}${tool('blank','skip','留空并跳过')}</div>
+    <div class="pin-hint">${icon('look',17)}看实物针脚旁的字，从左到右点选</div>
+    <div class="keys current">${keypad(e)}</div>
     ${old?'<div class="keys old"><small>原脚名</small>'+old+'</div>':''}
     <div id="pastePreview" role="status"></div>
    </div>`
@@ -172,7 +195,7 @@ function partsSheet(surface,d,dismiss){
   const stage=get('.pin-stage')
   const old=stage?[stage.querySelector('.pin-model'),...all('.pin-label')]:[]
   const rects=new Map(old.map(el=>[el.dataset.slot,el.getBoundingClientRect()]))
-  e.angle=(e.angle+90)%360;e.pos.clearance=false
+  e.custom=null;e.angle=(e.angle+90)%360;e.pos.clearance=false
   render(!e.locating)
   if(!stage||matchMedia('(prefers-reduced-motion: reduce)').matches)return
   const container=get('.pin-stage')
@@ -193,18 +216,17 @@ function partsSheet(surface,d,dismiss){
   for(const pin of all('[data-leg], [data-pad], .pin-label')){
    pin.classList.toggle('target',(pin.dataset.leg||pin.dataset.pad||pin.dataset.slot)===field.dataset.slot)
   }
-  if(focus){field.focus();field.select()}
+  get('.keys.current').innerHTML=keypad(e)
+  if(focus&&e.custom===i){field.focus();field.select()}
  }
  function fill(e,value){
+  remember(e)
   e.values[e.index]=value
-  const field=get('.pin-label[data-index="'+e.index+'"]')
-  note('')
-  field.value=value??''
-  if(!matchMedia('(prefers-reduced-motion: reduce)').matches)field.animate([{scale:'.94'},{scale:'1'}],{duration:160,easing:'ease-out'})
+  e.custom=null
   const indices=order(e),n=indices.indexOf(e.index)
-  const next=indices.slice(n+1).concat(indices.slice(0,n)).find(i=>!e.values[i])
-  mark(e,next??e.index)
-  syncAnchor(e)
+  const next=indices.slice(n+1).concat(indices.slice(0,n)).find(i=>e.values[i]===null)
+  e.index=next??e.index
+  render()
  }
  function paste(event,e,i){
   if(preview){
@@ -225,7 +247,10 @@ function partsSheet(surface,d,dismiss){
   for(const field of all('.pin-label')){
    field.readOnly=true
    const j=indices.indexOf(Number(field.dataset.index))
-   if(j!==-1){field.classList.add('preview');field.value=names[j]}
+   if(j!==-1){
+    field.classList.add('preview');field.value=names[j]
+    if(field.tagName==='BUTTON')field.textContent=names[j]
+   }
   }
  }
  function placement(e){
@@ -259,6 +284,7 @@ function partsSheet(surface,d,dismiss){
    if(n<1||n>24||r<0||r>13||r%8>=6)return null
    return {id,clip:(r<8?'A':'B')+n,hole:r%8+1}
   })
+  if(labels(e).includes(false))return {error:'空位待核实'}
   if(mapping.includes(null))return {error:'超出可用孔位'}
   if(new Set(mapping.map(p=>p.clip)).size!==ids.length)return {error:'多个针脚共用一个点位'}
   return {mapping}
@@ -319,7 +345,10 @@ function partsSheet(surface,d,dismiss){
   const body=skipped?`<div class="part-skip">${icon(e.choice==='unsure'?'help':'absent',48)}<h2>${skip}</h2>
     ${button('restore',icon('undo',16)+'重新选择','secondary')}</div>`:
     location?placement(e):edit?editor(e):options(e)
-  const hasNew=batch.some(b=>b.choice==='entered')
+  const hasNew=batch.some(b=>b.choice==='entered'||b.choice==='selected'&&b.selected.source==='candidate')
+  const voltage=active(e)&&e.item.need.includes('signal_mv')?`<div class="signal-level">
+   <span>信号电压 · 看不清选“不确定”</span>
+   ${[1800,2500,3300,5000,null].map(v=>toggle('mv-'+(v||0),v?v/1000+' V':'不确定',e.mv===v)).join('')}</div>`:''
   const step=canLocate(e)?button('locate',icon(location?'prev':'locate',16)+(location?e.choice==='selected'?'重选器件':'脚名':'定位'),'secondary'):''
   surface.innerHTML=`<div class="parts-shell">
    <div class="parts-bar">
@@ -329,7 +358,7 @@ function partsSheet(surface,d,dismiss){
    </div>
    <div class="part-scroll"><div class="part-body ${edit?'editing':location?'locating':'choosing'}">
     <div class="part-head">${alternate}${title}${tools?`<div class="part-tools">${tools}</div>`:''}${step}</div>
-    ${body}</div></div>
+    ${body}${voltage}</div></div>
    <div class="parts-foot">
     <div class="part-modes">${toggle('missing',icon('absent',16)+'没有这个器件',e.choice==='unavailable')}
     ${toggle('unsure',icon('help',16)+'不确定',e.choice==='unsure')}</div>
@@ -344,11 +373,15 @@ function partsSheet(surface,d,dismiss){
    get('#partName').oninput=ev=>e.name=ev.target.value
    for(const field of all('.pin-label')){
     const i=Number(field.dataset.index)
+    if(field.tagName!=='INPUT')continue
     field.onfocus=()=>mark(e,i,false)
+    field.onkeydown=ev=>{
+     if(ev.isTrusted&&ev.key==='Enter'&&!preview){ev.preventDefault();fill(e,e.values[i])}
+    }
     field.oninput=()=>{e.values[i]=field.value.trim()||null;syncAnchor(e);note('')}
     field.onpaste=ev=>paste(ev,e,i)
    }
-   get('#cols').onkeydown=ev=>{
+   if(get('#cols'))get('#cols').onkeydown=ev=>{
     if(ev.key==='Enter'&&ev.isTrusted&&!preview)customSize(e)
    }
    mark(e,e.index,focus)
@@ -359,13 +392,15 @@ function partsSheet(surface,d,dismiss){
   const a={item_id:e.item.item_id,choice:e.choice}
   if(!active(e))return a
   if(e.choice==='selected')a.card_id=e.selected.card_id
-  else Object.assign(a,{name:e.name.trim(),model:e.model,pin_slots:slotsOf(e.model).map((id,i)=>({id,label:e.values[i]}))})
+  else Object.assign(a,{name:e.name.trim()||e.item.name,model:e.model,pin_slots:slotsOf(e.model).map((id,i)=>
+   e.values[i]===false?{id,label:null,empty:true}:{id,label:e.values[i]})})
+  if(e.item.need.includes('signal_mv'))a.signal_mv=e.mv??null
   if(e.item.need.includes('placement')&&e.pos.clip)a.placement={...e.pos,rotation_deg:e.angle}
   return a
  }
  function save(){
   if(!ready||sending||done)return
-  const missing=batch.findIndex(e=>!e.choice||(e.choice==='entered'&&!e.name.trim()))
+  const missing=batch.findIndex(e=>!e.choice)
   if(missing>=0){at=missing;render();return note(batch[at].choice?'请填写器件名':'请选择一个选项')}
   sending=true
   get('.parts-shell').inert=true
@@ -377,7 +412,7 @@ function partsSheet(surface,d,dismiss){
   e.previous=e.previous.concat(e.values).filter(Boolean)
   e.model=partModel(e.model.kind,rows,cols)
   e.values=slotsOf(e.model).map(()=>null)
-  e.index=0;e.pos=fresh()
+  e.index=0;e.pos=fresh();e.custom=null;e.undo=[]
  }
  function customSize(e){
   const rows=Number(get('#rows').value),cols=Number(get('#cols').value)
@@ -389,18 +424,27 @@ function partsSheet(surface,d,dismiss){
   const menu=get('.pin-spec[open]')
   if(menu&&!menu.contains(event.target))menu.open=false
   const e=batch[at],pin=event.target.closest('[data-leg],[data-pad]')
-  if(pin&&pin.closest('.pin-stage'))return mark(e,slotsOf(e.model).indexOf(pin.dataset.leg||pin.dataset.pad))
+  if(pin&&pin.closest('.pin-stage')&&!preview){
+   e.index=slotsOf(e.model).indexOf(pin.dataset.leg||pin.dataset.pad)
+   e.custom=null
+   return render()
+  }
   const key=event.target.closest('[data-part]')?.dataset.part
   if(!key)return
   if(preview){
    if(!['apply','discard','save'].includes(key))return note('请先核对粘贴内容')
+   if(key!=='discard')remember(e)
    if(key!=='discard')preview.indices.forEach((i,j)=>e.values[i]=preview.names[j])
-   preview=null
+   preview=null;e.custom=null
    render()
    if(key!=='save')return
   }
   const [op,n,c]=key.split('-')
+  if(op!=='other')e.custom=null
   switch(op){
+   case 'more':e.more=!e.more;break
+   case 'mv':e.mv=Number(n)||null;break
+   case 'slot':e.index=Number(n);e.custom=null;break
    case 'goto':at=Number(n);break
    case 'back':at--;break
    case 'next':at++;break
@@ -413,7 +457,8 @@ function partsSheet(surface,d,dismiss){
    case 'own':
     if(e.choice==='selected'&&e.selected.model){
      if(e.values.some(Boolean))e.previous=e.previous.concat(e.values).filter(Boolean)
-     e.model=e.selected.model;e.name=e.selected.name;e.values=labels(e);e.index=0
+     e.model=e.selected.model;e.name=e.selected.name;e.values=labels(e);e.undo=[]
+     e.index=Math.max(0,e.values.findIndex((v,j)=>!v||e.cards.some(c=>c.pin_slots?.[j]?.label!==v)))
     }
     e.choice='entered';e.locating=false;break
    case 'unsure':case 'missing':
@@ -423,19 +468,28 @@ function partsSheet(surface,d,dismiss){
    case 'reset':e.pos=fresh();render();return
    case 'size':resize(e,Number(n),Number(c));break
    case 'set':return customSize(e)
-   case 'key':return fill(e,shortcuts[n])
-   case 'other':return mark(e,e.index)
+   case 'key':
+    fill(e,keyList(e)[n])
+    if(event.detail===0)get('.keys.current button')?.focus()
+    return
+   case 'other':remember(e);e.custom=e.index;if(e.values[e.index]===false)e.values[e.index]=null
+    return render(true)
+   case 'empty':return fill(e,false)
+   case 'undo':if(e.undo.length)Object.assign(e,e.undo.pop());e.custom=null;break
    case 'blank':return fill(e,null)
-   case 'old':fill(e,e.previous.splice(Number(n),1)[0]);break
+   case 'old':return fill(e,e.previous.splice(Number(n),1)[0])
    case 'save':return save()
    default:return
   }
-  render(['size','old','own','goto','back','next','restore'].includes(op))
+  e.custom=null
+  render()
+  if(event.detail===0)get('.pin-label.target,.pick.chosen')?.focus()
  }
  function cancel(){
   const menu=get('.pin-spec[open]')
   if(menu){menu.open=false;menu.querySelector('summary').focus();return}
   if(preview){preview=null;render(true);return}
+  if(batch[at].custom!==null){batch[at].custom=null;render();return}
   if(!sending)dismiss()
  }
  function receive(key,code){

@@ -1,0 +1,103 @@
+/* Warm Silver · task cues for the main window and the compact viewer. */
+:root{--peach:#f7e8dd;--clay:#b34d25;--dim:#66675e}
+svg[data-ku]{display:block;flex:none;pointer-events:none;overflow:visible}
+.primary svg[data-ku]{--kd-b:#96988f}
+button[data-a]:has(svg[data-ku]):focus-visible{outline-offset:3px}
+.framed #menu .icon:hover svg[data-ku]{transform:none}
+nav button{font-weight:500}
+nav button{min-width:84px}
+.stage .step-copy{display:flex;flex-direction:column;align-items:center;gap:0}
+.step-count{display:flex;align-items:center;gap:8px;color:var(--dim);margin-bottom:14px;font-size:13px;font-weight:450}
+.step-count i{display:inline-block;width:3px;height:3px;border-radius:50%;background:currentColor}
+.stage .step-actions{width:100%;display:flex;align-items:center;justify-content:center;gap:8px}
+.stage p{font-size:15px;line-height:1.65}
+.stage .skip{margin:12px 0 0}
+.scope-key .time-point,.review-foot .uncertain{display:flex;align-items:center;gap:6px}
+.scope-key .time-point{margin-left:auto;white-space:nowrap}
+.pair-review .review-foot{box-shadow:0 -5px 8px var(--panel)}
+@media(max-height:580px){.stage .skip{margin-top:4px}}
+.stage .choose{width:348px;max-width:100%;gap:10px}
+.stage .choose button{padding:14px 18px;font-size:15px}
+.stage .choose small{font-size:12px}
+.stage .primary{font-size:15px;min-height:48px}
+.stage .primary svg{width:20px;height:20px}
+.stage[data-stage="2"] .step-copy{width:min(380px,100%)}
+.stage[data-stage="2"] .artboard:before,.home .artboard:before,.light-layout .artboard:before{
+ background:radial-gradient(#a8a29765 .95px,transparent 1px) center/16px 16px,radial-gradient(ellipse closest-side,#f4d6bc40,transparent)}
+.home h1{letter-spacing:-1.2px;font-size:clamp(28px,3.35vw,40px)}
+.home .status{font-size:15px}
+.device-info{min-width:0}
+.home .dock:has(.app-link){flex-direction:column;padding:8px;width:100%;gap:2px}
+.home .dock .app-link,.home .dock .shortcut{width:100%;gap:15px;padding-inline:15px;min-height:56px;font-size:15px;border-radius:15px}
+.home .dock .app-link,.home .dock .shortcut{justify-content:flex-start;padding-inline:18px}
+.home .dock .app-link small{margin-left:auto;font-weight:400}
+.home .dock .app-link small+svg:last-child{margin-left:0}
+.home .dock .shortcut svg:last-child{margin-left:auto}
+.home .dock button:hover,.stage .choose button:hover{background:#f2f0e9}
+.home .dock button.primary:hover{background:#484943}
+.home .dock{justify-content:center}
+@media(min-width:760px){
+ .stage[data-stage="2"],.home{display:grid;grid-template-columns:1.18fr 1fr;gap:clamp(20px,4vw,60px);max-width:1016px;margin:auto;justify-items:center;padding-bottom:30px}
+ .home .artboard,.stage[data-stage="2"] .artboard{height:clamp(280px,57dvh,510px);margin:0}
+ .stage[data-stage="2"] .step-copy,.device-info{text-align:left;align-items:start;justify-self:start}
+ .stage[data-stage="2"] .step-actions,.home .dock{justify-content:start}
+ .stage[data-stage="2"] h1{font-size:clamp(25px,3.1vw,36px)}
+ .home .status{justify-content:start;margin:12px 0 0 5px}
+ .device-info{width:min(100%,356px)}
+}
+@media(max-width:759px){
+ .home .artboard{height:min(33dvh,256px);margin-bottom:6px}
+ .device-info{width:min(100%,344px)}
+ .home .dock{margin-top:11px}
+ .home .dock .app-link,.home .dock .shortcut{min-height:42px}
+}
+.step-actions .choose button,.home .dock button{transition:background-color .16s ease,transform .16s ease}
+.step-actions .choose button:active{transform:scale(.985)}
+.first-light{background:transparent;padding:0;margin:0 0 20px}
+.first-light>p{margin:16px 0;font-size:14px}
+.prompt-art{display:flex;align-items:center;gap:10px;justify-content:center;padding:8px 0;color:var(--clay)}
+.prompt-art>i{width:56px;height:0;border-top:2px dotted #beb8aa}
+.first-light details{border-radius:15px;background:var(--sub);padding:12px 15px}
+.first-light summary{display:flex;justify-content:space-between;align-items:center;font-weight:500;cursor:pointer}
+.first-light details p{margin-top:8px;font-size:13px;text-align:left}
+.first-light details[open] svg{transform:rotate(180deg)}
+.panel h2{font-size:20px;margin-bottom:18px}
+.uncertain{color:var(--dim);font-size:12px;margin:0 0 10px}
+.guide-nav button[aria-pressed=true] svg{color:var(--clay)}
+.guide-nav button{gap:6px;font-weight:550}
+.long-guide .shared-nodes{color:var(--ink);font-size:13px;background:#f2f0e9;border-radius:12px;padding:7px 5px}
+.long-guide .part-column{padding-block:7px;font-size:13px;font-weight:400}
+.long-guide .part-column b{font-weight:600}
+.part-inputs .pin-hint{display:flex;align-items:center;justify-content:center;gap:6px;color:var(--dim);font-weight:450;font-size:13px}
+.pin-hint svg{color:var(--clay)}
+.part-inputs:has(#pastePreview:not(:empty)) .pin-hint{display:none}
+.pin-box .pin-label::placeholder{color:var(--dim)}
+@media(max-height:560px){
+ .part-inputs{margin:6px 0;gap:6px}
+ .part-head{margin-bottom:4px}
+}
+.panel .fx button{font-size:14px;font-weight:450}
+.panel .fx svg{width:23px;height:23px}
+.panel .fx button[aria-pressed=true] svg[data-ku]{animation:none}
+#syncline button{gap:10px;font-size:15px}
+#syncline svg{width:19px;height:19px}
+.library-head{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:24px}
+.library-head h1{font-size:28px}
+.library-head .search{margin:0;border-radius:15px;width:min(46%,288px)}
+.collection .card{grid-template-rows:96px auto auto;align-content:center;gap:6px;border-radius:22px}
+.collection .card>span{font-size:16px;font-weight:550}
+.collection .card>small{font-weight:400;font-size:13px}
+.collection .card>small:last-child{position:static}
+.collection .card:has(>small:last-child){padding-top:18px}
+@media(max-width:840px){.collection .grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-height:640px){
+ .panel h2{font-size:17px;margin-bottom:10px}
+ .stage .choose button{padding-block:8px}
+ .stage .choose{gap:6px}
+ .stage .step-actions:has(.choose){margin-top:16px}
+ .step-count{margin-bottom:6px}
+}
+@media(prefers-reduced-motion:reduce){
+ .lit .pixel{animation:none!important}
+ .stage .choose button:hover,.card:hover{transform:none}
+}

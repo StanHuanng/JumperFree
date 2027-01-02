@@ -34,9 +34,10 @@ try {
     $license = & $pythonPath -c "import sys; print(sys.base_prefix)"
     Copy-Item "$license/LICENSE.txt" "$stage/licenses/Python.txt"
     Copy-Item "$PSScriptRoot/ui/vendor/Inter.LICENSE" "$stage/licenses/Inter.txt"
+    Copy-Item "$PSScriptRoot/ui/vendor/kubai.LICENSE" "$stage/licenses/kubai.txt"
     New-Item -ItemType Directory -Path "$stage/ui/vendor" -Force | Out-Null
     Copy-Item ui/*.css,ui/*.js,ui/index.html,ui/mark.svg -Destination "$stage/ui"
-    Copy-Item ui/vendor/uPlot.min.css,ui/vendor/uPlot.iife.min.js,ui/vendor/inter.woff -Destination "$stage/ui/vendor"
+    Copy-Item ui/vendor/uPlot.min.css,ui/vendor/uPlot.iife.min.js,ui/vendor/inter.woff,ui/vendor/kubai.js -Destination "$stage/ui/vendor"
     Copy-Item "$PSScriptRoot/使用说明.txt" $stage
     Add-Type -AssemblyName System.Drawing
     $bmp = [Drawing.Bitmap]::new(128,128)

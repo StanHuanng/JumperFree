@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..host import bursts
 from .session import MAX_GUIDE_PINS, MAX_SIGNAL_EDITS, AgentSession
 
 INSTRUCTIONS = """\
@@ -27,7 +28,9 @@ Fast wiring workflow:
 Call describe_board for the real Clip names. If planning rejects an intent
 before writing, use the reported error to replan within scope. Stop physical
 changes on unresolved writes or SESSION_LOST.
-Use exercise_signal_net for an authorized brief interruption of an existing
+Use diagnose first with an exact capture_id or historical record. Never infer a
+fault from missing edges or invent an extra probe. On legacy boards only,
+use exercise_signal_net for an authorized brief interruption of an existing
 ordinary signal. It measures before and during the break and restores the original
 route in one call. Use target-board readback for functional evidence.
 Whenever asking a user to inspect, plug or move a physical pin, first light that
@@ -37,7 +40,7 @@ SESSION_LOST stops the Host. Report a stop only when stop_confirmed is true.
 Mini wiring requires a local placement review independent of chat. No UI support
 means no permission. Never authorize a request on the user's behalf. Only probe
 reviewed pins in the allowed modes. Mini disables active signal interruption.
-Mini Rev C uses the matrix exclusively for signals. Never route VCC or GND through
+Mini uses the matrix exclusively for signals. Never route VCC or GND through
 its signal matrix. On legacy boards supporting parallel supply routing, pass
 current_ma for supply and return nets. Signal nets need no current_ma.
 measure_voltage reads the voltage on one clip (it never changes the netlist). Use it
@@ -58,7 +61,17 @@ TOOL_DESCRIPTIONS = {
         "Plan create/modify/delete for one net. Returns a plan_id. Set guide=true to light "
         "the plan now without changing connections. Rev C accepts signal nets only. "
         "Legacy boards supporting parallel supply paths accept current_ma."),
+    "plan_placement": (
+        "Compare Mini poses locally. Each instance needs item_id, model, pin_slots (or Studio card_id), "
+        "geometry.pitch_mm, allowed rotations and optional placement {anchor,clip,hole,rotation_deg}, fixed. "
+        "Connections use item_id:r1c1 endpoints. Pass candidate signal_changes and signal_pins as placement "
+        "to preview_circuit. No connection or authorization."),
+    "preview_circuit": (
+        "Local Mini routing and probe check. Use assume_empty only for a hypothetical empty layout. "
+        "Optional placement is a list of mapped pins. For capture give measurement nodes and rate. "
+        "No connection, plan ID, or authorization."),
     "plan_circuit": (
+        "Pass the current preview state_ref when available. Recompute hypothetical layouts first. "
         "Plan a group of ordinary signal net edits together and get one plan_id for "
         "one guide_leds and one execute_plan. Each edit names a net, its action, and "
         "exact clip names for create or modify. Use plan_net_change separately for "
@@ -77,7 +90,8 @@ TOOL_DESCRIPTIONS = {
         "shown by guide=true or guide_leds. Mini requires the matching local review. "
         "Errors: PLAN_UNKNOWN, PLAN_STALE (state changed, plan again), PLAN_NOT_GUIDED."),
     "exercise_signal_net": (
-        "Temporarily open an ordinary signal created by plan_circuit, measure one member "
+        "Disabled on Mini. On supported legacy profiles only, temporarily open an ordinary "
+        "signal created by plan_circuit, measure one member "
         "Clip before and during the break, then restore its exact route. The user must "
         "authorize interrupting the signal. Report the voltage and restoration result."),
     "all_open": (
@@ -88,13 +102,26 @@ TOOL_DESCRIPTIONS = {
         "Uses the clip's own net path, or for a clip in no net a free BUS for the reading only; "
         "every switch is restored and the netlist does not change. An unconnected clip reads "
         "about 2.5 V. window_ms > 0 also returns min/max over that time (signal activity)."),
-    "capture_signals": (
-        "Mini Rev C supports one immediate burst, two analog clips at 64000..320000 Hz "
-        "or three logic clips at 100000..3200000 Hz, one frame. "
-        "Mini rev B lab6.2 through lab6.4. Two clips: dual ADC on empty matrix, Hz per channel "
-        "25000/50000/100000/125000/128000/500000/680851. Above 128000 frames have gaps "
-        "and statistics cover the last frame only. Three distinct clips: logic snapshot "
-        "100000..6400000 Hz triggered by first rising edge, one frame. Raw adds base64. recovered_frames lists CRC-verified parity repairs. ADC may reacquire twice after invalid transfers, reported in rejected_attempts."),
+    "capture_signals": bursts.describe(bursts.MINI) + ". Raw adds base64. Returns capture_id.",
+    "run_diagnostic": (
+        "Only for an explicitly requested, interruptible signal test. Request a one-shot Studio "
+        "review of all pins. Wait for local approval, then repeat the identical arguments and ID. "
+        "Bias briefly applies weak pulls. I2C requires a trusted card_id and one known address, "
+        "nodes in SCL,SDA order. Never scan. PWM targets a short 10 kHz waveform mean in mV. "
+        "Repair requires a recent matching I2C baseline, the exact signal net name, independent "
+        "local evidence and explicit approval to interrupt once and retest address and bypass. "
+        "Never retry with another ID or assume device identity."),
+    "diagnose": (
+        "Analyze one historical capture_id or provided record, without opening a port or Studio. "
+        "For I2C supply i2c=[SCL,SDA] and optionally the expected 7-bit address. "
+        "A record is one window with mode, nodes, channels (bits or mV), hz, optional configured_hz, "
+        "write_fps, load, time, power_mv and independent endpoint {counter,window,count,reference,tolerance}. "
+        "Other record kinds: release_check (before_mv, after_mv, adc, probe_states), cooperating_adc "
+        "(path, shared, role, baseline_role, pullup, baseline_pullup, adc, isolated_down) and "
+        "bus_check (near_mv, far_mv, response, optional cooperating ADC endpoint). "
+        "A cooperating ADC shares the fixture and cannot substitute for a repair meter. "
+        "Never substitute history for current evidence. Only when explicitly requested, capture can "
+        "use already approved probes in an existing Mini session. Never add a third probe yourself."),
     "scan_voltages": (
         "Read a list of clips (or all clips) in one call without changing the netlist. "
         "Use quick=true for preliminary placement reconnaissance. The result states "
@@ -110,6 +137,16 @@ def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
 
 _PLAN_ID = {"type": "string", "pattern": "^p-(?:[0-9a-f]{10}|[0-9a-f]{40})$",
             "description": "plan_id returned by plan_circuit or plan_net_change."}
+
+_CHANGES = {
+    "type": "array", "minItems": 1, "maxItems": MAX_SIGNAL_EDITS,
+    "items": _schema({
+        "action": {"type": "string", "enum": ["create", "modify", "delete"]},
+        "name": {"type": "string", "minLength": 1},
+        "nodes": {"type": "array", "minItems": 2, "items": {"type": "string"},
+                  "description": "Exact clip names for create or modify. Omit for delete."},
+    }, ["action", "name"]),
+}
 
 TOOL_SCHEMAS = {
     name: {"name": name, "description": TOOL_DESCRIPTIONS[name], "inputSchema": schema}
@@ -129,16 +166,30 @@ TOOL_SCHEMAS = {
                                            "Omit for signal nets.")},
             "guide": {"type": "boolean", "description": "Also light the validated plan."},
         }, ["action", "name"])),
+        ("plan_placement", _schema({
+            "instances":{"type":"array","minItems":1,"maxItems":8,"items":_schema({
+                "item_id":{"type":"string"},"card_id":{"type":"string"},
+                "model":{"type":"object"},"pin_slots":{"type":"array","items":{"type":"object"}},
+                "geometry":{"type":"object"},"placement":{"type":"object"},"fixed":{"type":"boolean"},
+                "rotations":{"type":"array","items":{"enum":[0,90,180,270]}},
+            },["item_id"])},
+            "connections":{"type":"array","maxItems":15,"items":_schema({
+                "name":{"type":"string"},"pins":{"type":"array","items":{"type":"string"}}
+            },["name","pins"])},
+            "occupied":{"type":"array","maxItems":48,"items":{"type":"string"}},
+            "reserved_paths":{"type":"integer","minimum":0,"maximum":16},
+            "limit":{"type":"integer","minimum":1,"maximum":5},
+        },["instances"])),
+        ("preview_circuit", _schema({
+            "signal_changes": _CHANGES, "assume_empty":{"type":"boolean"},
+            "placement":{"type":"array","maxItems":128,"items":{"type":"object"}},
+            "measurement":_schema({"nodes":{"type":"array","items":{"type":"string"}},
+                                   "rate":{"type":"integer"},"frames":{"const":1}},["nodes"]),
+        }, ["signal_changes"])),
         ("plan_circuit", _schema({
-            "signal_changes": {
-                "type": "array", "minItems": 1, "maxItems": MAX_SIGNAL_EDITS,
-                "items": _schema({
-                    "action": {"type": "string", "enum": ["create", "modify", "delete"]},
-                    "name": {"type": "string", "minLength": 1},
-                    "nodes": {"type": "array", "minItems": 2, "items": {"type": "string"},
-                              "description": "Exact clip names for create or modify. Omit for delete."},
-                }, ["action", "name"]),
-            },
+            "state_ref":{"type":"string","pattern":"^state_[0-9a-f]{32}$",
+                         "description":"Current Mini get_state or preview reference. Never an approval."},
+            "signal_changes": _CHANGES,
             "guide": {"type": "boolean", "description": "Also light the validated plan."},
         }, ["signal_changes"])),
         ("guide_leds", _schema({"plan_id": _PLAN_ID}, [])),
@@ -164,14 +215,44 @@ TOOL_SCHEMAS = {
             "nodes": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
             "quick": {"type": "boolean", "description": "Allow a firmware-accelerated coarse survey."},
         }, [])),
-        ("capture_signals", _schema({
-            "nodes": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "string"}},
-            "rate": {"type": "integer", "minimum": 25000, "maximum": 6400000},
-            "frames": {"type": "integer", "minimum": 1, "maximum": 32},
-            "raw": {"type": "boolean"},
-        }, ["nodes", "rate"])),
+        ("capture_signals", bursts.schema(bursts.MINI)),
+        ("run_diagnostic", _schema({
+            "request_id": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+            "action": {"type":"string","enum":["bias","i2c","pwm","repair"]},
+            "name": {"type":"string","minLength":1,"maxLength":40},
+            "nodes": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2},
+            "address": {"type":"integer","minimum":8,"maximum":119},
+            "card_id": {"type":"string","maxLength":80},
+            "target_mv": {"type":"integer","minimum":200,"maximum":3100},
+        }, ["request_id","action","nodes"])),
+        ("diagnose", _schema({
+            "symptom": {"type": "string", "minLength": 1, "maxLength": 160},
+            "target": {"type": "string", "minLength": 1, "maxLength": 160},
+            "capture_id": {"type": "string", "maxLength": 80},
+            "record": {"type": "object", "description": "One historical record, never a path."},
+            "i2c": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                    "items": {"type": "string"}, "description": "SCL then SDA in this window."},
+            "address": {"type": "integer", "minimum": 0, "maximum": 127},
+            "capture": _schema({
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                "mode": {"type": "string", "enum": ["analog", "logic"]},
+                **{k: v for k, v in bursts.schema(bursts.MINI)["properties"].items()
+                   if k in ("nodes", "rate")},
+            }, ["request_id", "mode", "nodes", "rate"]),
+        }, ["symptom", "target"])),
     )
 }
+
+
+def run_diagnostic(session: AgentSession, **kwargs) -> dict[str, Any]:
+    return session.active.request(**kwargs)
+
+
+def diagnose(session: AgentSession, symptom: str, target: str, **kwargs) -> dict[str, Any]:
+    if any(v is None for v in kwargs.values()):
+        return dict(ok=False, verified=False, operation="diagnose", actions_taken=[], end_state="unknown",
+                    error=dict(code="BAD_ARG", message="Omit unused diagnostic arguments."))
+    return session.diagnose(symptom, target, **kwargs)
 
 
 def capture_signals(session: AgentSession, nodes: list[str], rate: int, frames: int = 1,
@@ -193,9 +274,25 @@ def plan_net_change(session: AgentSession, action: str, name: str,
     return session.plan(action, name, nodes, current_ma, guide)
 
 
+def plan_placement(session, instances, connections=None, occupied=None, limit=3, reserved_paths=0):
+    from ..core import JfError
+    from ..service.placement import solve
+    try:
+        return solve(instances, [] if connections is None else connections,
+                     [] if occupied is None else occupied, limit, reserved_paths)
+    except JfError as exc:
+        return dict(ok=False,operation="plan_placement",error=exc.as_dict(),actions_taken=[])
+
+
+def preview_circuit(session, signal_changes, assume_empty=False, placement=None, measurement=None):
+    return session.preview_circuit(signal_changes, assume_empty, placement, measurement)
+
+
 def plan_circuit(session: AgentSession, signal_changes: list[dict[str, Any]],
-                 guide: bool = False) -> dict[str, Any]:
-    return session.plan_circuit(signal_changes, guide)
+                 guide: bool = False, **kwargs) -> dict[str, Any]:
+    if "state_ref" in kwargs and not isinstance(kwargs["state_ref"],str):
+        return dict(ok=False,error=dict(code="BAD_ARG",message="Use the current state reference."))
+    return session.plan_circuit(signal_changes, guide, **kwargs)
 
 
 def guide_leds(session: AgentSession, plan_id: str | None = None) -> dict[str, Any]:

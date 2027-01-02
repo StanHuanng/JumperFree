@@ -79,4 +79,4 @@ def control_opener(port, serial):
     if not report["ready"]:
         transport.close()
         raise HostError("DEVICE_FAULT", "Mini 暂不可用，已停止。", snapshot=report)
-    return transport, "serial:" + port, report["info"]
+    return transport, "serial:" + port, dict(report["info"], serial=report.get("serial"))

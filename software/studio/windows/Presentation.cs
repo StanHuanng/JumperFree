@@ -18,7 +18,7 @@ sealed partial class Studio {
     readonly TaskCompletionSource<bool> loaded = new TaskCompletionSource<bool>();
     TaskCompletionSource<int> pendingDisplay;
     int ticket;
-    bool viewer;
+    bool viewer, monitoring;
 
     static PipeSecurity Access() {
         var acl = new PipeSecurity();
@@ -62,10 +62,11 @@ sealed partial class Studio {
         string data = Utf8.GetString(await ReadBytes(input,BitConverter.ToInt32(length,0)));
         await loaded.Task;
         if (data == "activate") {
-            if (formPipe != null) { RaiseWindow(); return 0; }
+            if (formPipe != null && acceptedReview == null) { RaiseWindow(); return 0; }
             if (viewer || temporary) {
                 if (viewer) {
                     viewer = false;
+                    monitoring = false;
                     PlaceWindow(false);
                     StartBridge();
                 } else RestoreMain();
@@ -109,7 +110,7 @@ sealed partial class Studio {
                     var done = await Task.WhenAny(work,Task.Delay(13000));
                     if (done != work) { pendingDisplay = null; continue; }
                     var answer = await work;
-                    bool quit = viewer && answer == 10;
+                    bool quit = viewer && !monitoring && answer == 10;
                     server.WriteByte((byte)(answer == 10 ? 0 : answer));
                     server.Flush();
                     if (quit) { BeginInvoke((Action)Close); return; }
@@ -123,24 +124,30 @@ sealed partial class Studio {
     }
 
     // A display ACK cannot carry a decision. Each form owns a fresh, logon-only
-    // channel to the requesting Host. Closing or replacing the form revokes it.
+    // channel to the requesting Host. A matching acceptance retains only stop.
     NamedPipeServerStream formPipe;
-    string formKey, formType;
+    string formKey, formType, acceptedReview;
 
     void DropForm() {
         var old = formPipe;
         formKey = null;
+        acceptedReview = null;
         formPipe = null;
         if (old != null) old.Dispose();
     }
 
     void FormStatus(string key, string line) {
-        if (!IsDisposed && key == formKey)
+        if (!IsDisposed && key == formKey) {
+            if (line == "ACCEPTED" && formType == "review") acceptedReview = key;
             view.CoreWebView2.PostWebMessageAsString(formType + ":" + key + ":" + line);
+            if (line == "CLOSED" && viewer && !Visible && acceptedReview == key)
+                BeginInvoke((Action)Close);
+        }
     }
 
     async void AwaitForm(string key, string kind) {
         DropForm();
+        if (kind == "review") reviewNumber++;
         formKey = key;
         formType = kind;
         try {
@@ -176,8 +183,29 @@ sealed partial class Studio {
         } catch (Exception ex) { Debug.WriteLine(ex.Message); }
     }
 
+    async void FinishMonitor(int lastTicket) {
+        await Task.Delay(1700);
+        if (!IsDisposed && viewer && monitorOnly && !monitoring && ticket == lastTicket) Close();
+    }
+
     bool PresentationMessage(string message) {
+        if (message == "@finished") {
+            if (viewer && monitorOnly && !monitoring) FinishMonitor(ticket);
+            return true;
+        }
+        if (message.StartsWith("@accepted:",StringComparison.Ordinal)) {
+            // Hide only the matching receipt. Retain the private stop pipe until release.
+            if (acceptedReview != null && formKey == acceptedReview && message.Substring(10) == formKey) {
+                if (viewer) {
+                    monitoring = true;
+                    ShowMonitor();
+                }
+                else RestoreMain(true);
+            }
+            return true;
+        }
         if (message == "@leave" || message == "@leaveParts") {
+            if (message == "@leave") monitoring = false;
             if ((message == "@leaveParts") == (formType == "parts")) DropForm();
             return true;
         }
@@ -205,7 +233,8 @@ sealed partial class Studio {
         }
         if (message == "@ready") { loaded.TrySetResult(true); return true; }
         if (message == "@dismiss") {
-            if (viewer) BeginInvoke((Action)Close);
+            if (monitoring) ShowMonitor();
+            else if (viewer) BeginInvoke((Action)Close);
             else RestoreMain();
             return true;
         }
@@ -214,7 +243,10 @@ sealed partial class Studio {
         if (fields.Length == 3 && fields[1] == ticket.ToString() && pendingDisplay != null) {
             var result = fields[2];
             if (result == "show") ShowPresentation();
-            if (result == "closed") RestoreMain();
+            if (result == "closed") {
+                if (monitoring) ShowMonitor();
+                else RestoreMain();
+            }
             pendingDisplay.TrySetResult(result == "busy" ? Busy : result == "stale" ? Stale : result == "closed" ? 10 :
                 result == "show" || result == "updated" ? 0 : Failed);
         }

@@ -58,6 +58,21 @@
 .framed .present-bar{min-height:var(--caption);padding:0 var(--controls) 0 28px;gap:12px}
 .framed .present-bar h1{margin:0;font-size:19px}
 .framed .present-meta{margin:0}
+.framed #experimentStatus{-webkit-app-region:no-drag;app-region:no-drag}
+#experimentStop:focus-visible{outline:3px solid #e87839;outline-offset:2px}
+@media(max-width:540px),(max-height:420px){
+ .framed #presentation:has(.scope-panel){--caption:52px;--side:10px}
+ .framed .present-wrap:has(.scope-panel){padding:0 10px 10px;min-height:0;gap:6px}
+ .framed .present-wrap:has(.scope-panel) .present-bar{gap:8px;padding-left:38px}
+ .framed .present-wrap:has(.scope-panel) h1{font-size:16px;white-space:nowrap}
+ .framed .scope-panel{gap:4px;padding:10px 12px;min-height:0;border-radius:16px}
+ .framed .scope-panel .scope-key,.framed .scope-panel .scope-axis{font-size:11px;gap:6px}
+ .framed .scope-key b{font-size:13px}
+ .framed .scope-key .keydot{width:7px;height:7px}
+ .framed .notes li{padding:4px 10px 4px 6px;font-size:12px}
+ .framed .present-meta #experimentStatus{font-size:12px;gap:6px}
+ .framed .present-meta #experimentStop{padding:6px 12px}
+}
 .framed .present-meta .meta{background:none;padding:0;font-size:12px;gap:5px}
 .framed #presentation:has(.parts-done)>.window-bar{pointer-events:auto;app-region:drag}
 @media(max-width:760px){

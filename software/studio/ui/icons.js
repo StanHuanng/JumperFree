@@ -5,33 +5,39 @@ const paths = {
  rotate:'M20 10a8 8 0 1 0-.8 6.2M20 4v6h-6M9 12l3-3 3 3-3 3Z',
  pins:'M5 4h14q2 0 2 2v8q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM6 16v4m4-4v4m4-4v4m4-4v4M7 8h.2',
  down:'m6 9 6 6 6-6',prev:'m15 6-6 6 6 6',
- pencil:'m4 16 12-12q1.5-1.5 3 0l1 1q1.5 1.5 0 3L8 20l-5 1ZM14 6l4 4',
- locate:'M12 2v4m0 12v4M2 12h4m12 0h4M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0ZM14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
  absent:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM8 12h8',
  skip:'M18 5v14M5 6l8 6-8 6Z',
  undo:'M3 10h12a6 6 0 0 1 0 12h-3M8 5l-5 5 5 5',
- bookmark:'M5 5q0-2 2-2h10q2 0 2 2v16l-7-4-7 4Z',
- wave:'M2 8q2-3 5-1l3 2q2 1 4 0l3-2q3-2 5 1M2 15q2-3 5-1l3 2q2 1 4 0l3-2q3-2 5 1',
- breath:'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM19 12a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z M12 1v.1 M12 23v-.1 M1 12h.1 M23 12h-.1',
- speed:'M4 18a10 10 0 1 1 16 0H4ZM12 14l4-6',
- device:'M5 3.5h14q2 0 2 2v13q0 2-2 2H5q-2 0-2-2v-13q0-2 2-2Z M7 8h.1 M17 8h.1 M7 13h.1 M10.3 13h.1 M13.6 13h.1 M17 13h.1 M7 16.4h.1 M10.3 16.4h.1 M13.6 16.4h.1 M17 16.4h.1',
- library:'M4.5 3.5h4v17h-4z M11.5 3.5v17 M15 5l3.5-1 3.7 15.5-3.6 1z M4.5 8h4',
- lights:'M12 3c-5.6 0-10 3.9-10 9s4 9.4 9.6 9c3.7-.3.5-4.3 3.1-5.3 2-.8 7.3 1.2 7.3-4.6C22 6.3 17 3 12 3ZM7 13a.9.9 0 1 0 0 .1M9.8 8.6a.9.9 0 1 0 0 .1M15 7.7a.9.9 0 1 0 0 .1M18.8 11.3a.9.9 0 1 0 0 .1',
- settings:'M9.5 4 10 2.3h4L14.5 4l2.8 1.6 1.8-.4 2 3.5-1.4 1.5v3.6l1.4 1.5-2 3.5-1.8-.4-2.8 1.6-.5 1.7h-4L9.5 20l-2.8-1.6-1.8.4-2-3.5 1.4-1.5v-3.6L2.9 8.7l2-3.5 1.8.4ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z',
- help:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM9.1 9a3 3 0 1 1 4.2 2.9Q12 12.4 12 14M12 17h.01',
  next:'m9 6 6 6-6 6', arrow:'M4 12h16 M14 6l6 6-6 6', return:'M20 12H4m6 6-6-6 6-6',
  check:'M5 12l5 5 9-10', close:'M6 6l12 12M18 6 6 18',
- refresh:'M20 10a8 8 0 1 0-.75 6 M20 4v6h-6',
- usb:'M8 8V2h8v6 M6 8h12v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4ZM12 17v5 M11 5h2',
- plus:'M5 12h14M12 5v14', copy:'M8 8H21V21H8ZM15 5V3H3v12h2',
+ plus:'M5 12h14M12 5v14',
  box:'M2 7 12 2 22 7v10l-10 5-10-5ZM2 7l10 5 10-5M12 12v10M7 4.5l10 5',
- search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0Zm-2 5.5 5 5',
- power:'M12 2v9 M7 5a9 9 0 1 0 10 0', sun:'M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19',
  cable:'M3 18h2v-5h6v5h2M8 13V9a4 4 0 0 1 8 0v5a3 3 0 0 0 6 0M6 18v3m4-3v3',
- agent:'M12 2q0 10 10 10-10 0-10 10 0-10-10-10Q12 12 12 2Z',
- monitor:'M3 4h18v13H3ZM8 21h8m-4-4v4',
- clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2',
 };
+let iconSerial=0
+const motionCache=new WeakMap(),stillIcons=matchMedia('(prefers-reduced-motion: reduce)')
 function icon(name,size=18) {
+ if(Object.hasOwn(kubai.icons,name)){
+  const svg=kubai.duoMarkup(kubai.icons[name]).replaceAll('__K__','jf-icon-'+(++iconSerial))
+  return `<svg data-ku="${name}" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true">${svg}</svg>`
+ }
  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`
 }
+// Animate only on intent. No polling or per-icon observers on the board.
+function animateIcon(svg,on){
+ if(!svg||stillIcons.matches)return
+ if(!motionCache.has(svg))motionCache.set(svg,kubai.animateDuotone(svg,kubai.icons[svg.dataset.ku]))
+ motionCache.get(svg).hover(on)
+}
+for(const event of ['pointerover','pointerout','focusin','focusout']){
+ document.addEventListener(event,e=>{
+  const host=e.target.closest('button,summary,.search,.ku-action')
+  if(!host||host.contains(e.relatedTarget)||host.disabled)return
+  const on=event==='pointerover'||event==='focusin'
+  if(!on&&(event==='pointerout'?host.matches(':focus-visible'):host.matches(':hover')))return
+  animateIcon(host.querySelector('svg[data-ku]'),on)
+ })
+}
+stillIcons.addEventListener('change',()=>{
+ if(stillIcons.matches)document.querySelectorAll('svg[data-ku]').forEach(el=>motionCache.get(el)?.hover(false,true))
+})

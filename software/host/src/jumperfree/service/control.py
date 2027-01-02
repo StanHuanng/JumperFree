@@ -72,6 +72,33 @@ class PreparedSignalBatch:
     signal_nets: frozenset[str]
 
 
+def compile_signals(confirmed, profile, epoch, signal_nets, changes) -> PreparedSignalBatch:
+    """Pure router and compiler shared by preview and formal planning."""
+    candidate = confirmed
+    catalog = profile.nodes
+    # Release edits first so that a clip can move between two edited nets.
+    for change in changes:
+        name = change["name"]
+        previous = confirmed["nets"].get(name, {})
+        nodes = [*previous.get("nodes", ()), *change.get("nodes", ())]
+        if previous.get("current_ma") is not None or any(
+                catalog.get(node, {}).get("kind") not in {"clip", None} for node in nodes):
+            raise HostError("SIGNAL_BATCH_ONLY", "use plan_net_change separately for power or service nets",
+                            net=name)
+        if change["action"] != "create":
+            candidate = crossbar_delete_net(candidate, name)
+    for change in changes:
+        if change["action"] != "delete":
+            candidate = crossbar_create_net(candidate, change["name"], change["nodes"])
+    plan = compile_plan(confirmed, candidate, profile, base_epoch=epoch)
+    edited = {change["name"] for change in changes}
+    signals = (signal_nets - edited) | {
+        change["name"] for change in changes
+        if change["action"] == "create"
+        or (change["action"] == "modify" and change["name"] in signal_nets)
+    }
+    return PreparedSignalBatch(plan, state_with_tags(candidate, plan.tags), signals)
+
 class ControlService:
     """Own confirmed intent for one already-connected, initially empty MockDevice.
 
@@ -290,31 +317,11 @@ class ControlService:
 
     def prepare_signal_batch(self, changes: list[dict[str, Any]]) -> PreparedSignalBatch:
         """Compile all requested signal edits against one confirmed state."""
+        return compile_signals(*self.signal_snapshot(), changes)
+
+    def signal_snapshot(self):
         self.require_batch_state()
-        candidate = self._confirmed
-        catalog = self._profile.nodes
-        # Release edits first so that a clip can move between two edited nets.
-        for change in changes:
-            name = change["name"]
-            previous = self._confirmed["nets"].get(name, {})
-            nodes = [*previous.get("nodes", ()), *change.get("nodes", ())]
-            if previous.get("current_ma") is not None or any(
-                    catalog.get(node, {}).get("kind") not in {"clip", None} for node in nodes):
-                raise HostError("SIGNAL_BATCH_ONLY", "use plan_net_change separately for power or service nets",
-                                net=name)
-            if change["action"] != "create":
-                candidate = crossbar_delete_net(candidate, name)
-        for change in changes:
-            if change["action"] != "delete":
-                candidate = crossbar_create_net(candidate, change["name"], change["nodes"])
-        plan = compile_plan(self._confirmed, candidate, self._profile, base_epoch=self._epoch)
-        edited = {change["name"] for change in changes}
-        signals = (self._signal_nets - edited) | {
-            change["name"] for change in changes
-            if change["action"] == "create"
-            or (change["action"] == "modify" and change["name"] in self._signal_nets)
-        }
-        return PreparedSignalBatch(plan, state_with_tags(candidate, plan.tags), signals)
+        return self._confirmed, self._profile, self._epoch, self._signal_nets
 
     def prepare_signal_exercise(self, name: str, node: str) -> tuple[PreparedSignalBatch, PreparedSignalBatch]:
         """Prepare a bounded disconnect and exact restore before touching the board."""
@@ -329,6 +336,29 @@ class ControlService:
         restore = compile_plan(removed.candidate, self._confirmed, self._profile,
                                base_epoch=self._epoch + 1, restore_tags=net_tags(self._confirmed))
         return removed, PreparedSignalBatch(restore, self._confirmed, self._signal_nets)
+
+    def prepare_reroute(self, name: str, node: str) -> tuple[PreparedSignalBatch, ...]:
+        """Compile both break-before-make paths, including an aborted make, before any I/O."""
+        off, aborted_restore = self.prepare_signal_exercise(name, node)
+        original = self._confirmed["nets"][name]
+        if self._epoch > 0xFFFFFFFB or len(original["nodes"]) != 2 or len(original["crosspoints"]) != 2:
+            raise HostError("SIGNAL_EXERCISE_ONLY", "Requires one two-terminal signal and four free epochs.")
+        avoid = {tuple(line) for line in original["lines"] if line[1] == "X"}
+        candidate = crossbar_create_net(off.candidate, name, original["nodes"], exclude_lines=avoid)
+        alt = candidate["nets"][name]
+        if (not avoid or avoid.intersection(map(tuple, alt["lines"])) or len(alt["crosspoints"]) != 2
+                or original["nodes"] != alt["nodes"]):
+            raise HostError("NO_FREE_PATH", "No independent direct route.")
+        tags = net_tags(self._confirmed)
+        make = compile_plan(off.candidate, candidate, self._profile,
+                            base_epoch=self._epoch + 1, restore_tags=tags)
+        trial = PreparedSignalBatch(make, state_with_tags(candidate, tags), self._signal_nets)
+        drop = compile_plan(trial.candidate, off.candidate, self._profile,
+                            base_epoch=self._epoch + 2, restore_tags=net_tags(off.candidate))
+        restore = compile_plan(off.candidate, self._confirmed, self._profile,
+                               base_epoch=self._epoch + 3, restore_tags=tags)
+        return (off, trial, PreparedSignalBatch(drop, off.candidate, off.signal_nets),
+                PreparedSignalBatch(restore, self._confirmed, self._signal_nets), aborted_restore)
 
     def require_batch_state(self) -> None:
         if self._all_opened:

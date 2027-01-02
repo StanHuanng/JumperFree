@@ -38,9 +38,11 @@ class MiniSafety:
         self.dispatch = None
         self.active_ticket = None
         self.guiding = False
+        self.address_grant = None
         self.features = set()
         self.observed = None
         self.supervisor_started = False
+        self.check_evidence = None
 
     @property
     def control(self):
@@ -56,6 +58,7 @@ class MiniSafety:
         self.running_until = None
 
     def cancel(self):
+        self.address_grant=None
         self.permit = self.pending = self.active_ticket = None
 
     def boundary(self):
@@ -119,9 +122,8 @@ class MiniSafety:
         self.expire()
         self.control.require_batch_state()
         old=self.control.signal_networks()
-        edits=[c for c in changes if not (c["action"] in ("create","modify") and
-               tuple(sorted(c["nodes"])) == old.get(c["name"])) and not
-               (c["action"]=="delete" and c["name"] not in old)]
+        from ..service.preview import edits_for
+        edits=edits_for(old, changes)
         if not edits:
             self.verify()
             return dict(ok=True,operation=operation,satisfied=True,epoch=self.control.epoch,
@@ -193,6 +195,8 @@ class MiniSafety:
         if not p or self.permit:
             return None
         return dict(ticket=p["ticket"],mode=p["mode"],nodes=list(p["nodes"]),
+                    task=deepcopy(p.get("task")),
+                    terminal=p.get("terminal"),
                     expires_in=max(0,int(p["expires"]-self.clock())),
                     changes=deepcopy(p["changes"]),led=deepcopy(p["led"]),
                     known={n:vars(self.facts[n]).copy() for n in p["nodes"] if n in self.facts},
@@ -211,15 +215,22 @@ class MiniSafety:
         if answer is None:
             self.cancel()
             return
+        fields={"conditions","pins","modes","minutes"}
+        if p.get("terminal"):
+            fields.add("independent_mv")
+            require(type(answer) is dict and type(answer.get("independent_mv")) is int
+                    and 3100<=answer["independent_mv"]<=3450,
+                    "NEEDS_CONFIRMATION","Check the remote terminal with an independent meter.")
         require(not self.permit and type(answer) is dict and
-                set(answer)=={"conditions","pins","modes","minutes"} and answer["conditions"] is True,
+                set(answer)==fields and answer["conditions"] is True,
                 "NEEDS_CONFIRMATION","Check placement, reference, operating conditions and safe disconnection.")
         pins=answer["pins"]
         require(type(pins) is dict and set(pins)==set(p["nodes"])-self.facts.keys(),
                 "PIN_UNKNOWN","Verify all missing pins.")
         facts={**self.facts,**{k:Pin.from_user(v) for k,v in pins.items()}}
         modes=answer["modes"]
-        require(type(modes) is list and all(isinstance(m,str) and m in MODES for m in modes) and
+        allowed={"disturb"} if p.get("task") else MODES
+        require(type(modes) is list and all(isinstance(m,str) and m in allowed for m in modes) and
                 (not p["mode"] or p["mode"] in modes),"MODE_UNKNOWN","Check requested measurements.")
         minutes=answer["minutes"]
         require(type(minutes) is int and 1<=minutes<=1440,"BAD_ARG","Choose a duration of 1 to 1440 minutes.")
@@ -227,11 +238,26 @@ class MiniSafety:
         plan=self.lookup(p["plan_id"]) if p["plan_id"] else None
         target=networks(plan.batch.candidate) if plan else old
         check_networks(old,target,facts,complete=True)
-        for mode in modes:
+        if self.check_evidence:
+            self.check_evidence(facts)
+        for mode in ([] if p.get("task") else modes):
             for n in p["nodes"]:
                 check_probe(target,[n],mode,facts)
         now=self.clock()
         until=self.running_until or now+minutes*60
+        if p.get("task"):
+            from .active import check_task
+            require(modes==["disturb"],"NEEDS_CONFIRMATION","Confirm the exact interruption.")
+            check_task(p["task"],old,facts)
+            self.facts=facts
+            self.running_until=until
+            self.active_ticket=ticket
+            self.permit=dict(task=deepcopy(p["task"]),until=min(p["expires"],until),ticket=ticket)
+            if p.get("terminal"):
+                from .repair import LocalMeter
+                self.permit["meter"]=LocalMeter(ticket,p["terminal"],answer["independent_mv"])
+                self.permit["until"]=min(self.permit["until"],now+15)
+            return
         scope={n:self.scopes.get(n,frozenset())|frozenset(modes) for n in p["nodes"]}
         self.active_ticket=ticket
         if plan:
@@ -256,6 +282,8 @@ class MiniSafety:
         target=networks(plan.batch.candidate)
         require(difference(old,target)==self.pending["changes"],"PLAN_STALE","Connection changes differ.")
         check_networks(old,target,grant["facts"],complete=True)
+        if self.check_evidence:
+            self.check_evidence(grant["facts"])
         self.verify()
         self.lookup(pid)
         require(self.permit is grant,"AUTH_EXPIRED","Confirm the plan again.")
@@ -274,10 +302,28 @@ class MiniSafety:
                 self.running_until=grant["end"]
                 self.observed=self.clock()
                 self.layout+=1
+                if grant.get("address_once"):
+                    self.address_grant=dict(grant["address_once"],epoch=self.control.epoch,layout=self.layout,
+                                            boot=self.s._client.boot,session=self.serial,
+                                            ticket=grant["ticket"],until=grant["until"])
             result["epoch"]=self.control.epoch if not self.control.blocked else None
             return result
         finally:
             self.inflight=self.dispatch=None
+
+    def redeem_address(self,task):
+        """Consume only the single transaction reviewed with the successful wiring plan."""
+        a=self.address_grant
+        require(a and not self.pending and not self.permit and not self.s._stop.is_set()
+                and self.serial==a["session"] and self.layout==a["layout"] and self.control.epoch==a["epoch"]
+                and self.s._client.boot==a["boot"] and self.clock()<a["until"]
+                and task==dict(a["task"],request_id=task.get("request_id")),
+                "OUT_OF_SCOPE","No matching local address approval.")
+        self.address_grant=None
+        self.pending=dict(ticket=a["ticket"],session=a["session"],layout=a["layout"],epoch=a["epoch"],
+                          boot=a["boot"],plan_id=None,nodes=a["members"],task=deepcopy(task),
+                          mode=None,changes=[],led=None,expires=a["until"])
+        self.permit=dict(task=deepcopy(task),until=a["until"],ticket=a["ticket"])
 
     def authorize_batch(self,batch):
         require(self.dispatch is not None and batch is self.dispatch and self.inflight,
@@ -292,7 +338,7 @@ class MiniSafety:
 
     def replay(self,pid):
         if isinstance(pid,str) and pid in self.receipts:
-            return dict(deepcopy(self.receipts[pid]),historical=True,
+            return dict(deepcopy(self.receipts[pid]),historical=True,source="receipt",actions_taken=[],
                         next="Historical receipt only. Call get_state for current status.")
 
     def probe(self,nodes,kind):
